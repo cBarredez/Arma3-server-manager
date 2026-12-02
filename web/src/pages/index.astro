@@ -353,6 +353,20 @@ import RuntimeStatus from '../components/RuntimeStatus.vue';
           </div>
         </div>
 
+        <!-- Workshop downloads: live state of every queued/running/finished mod download -->
+        <div id="mod-jobs-panel" class="card-panel d-none mb-3">
+          <div class="panel-header d-flex justify-content-between align-items-center gap-2">
+            <span><i class="fa fa-cloud-arrow-down me-2"></i>Workshop downloads</span>
+            <div class="d-flex align-items-center gap-2">
+              <span id="mod-jobs-summary" class="small text-muted" aria-live="polite"></span>
+              <button id="btn-clear-mod-jobs" class="btn btn-sm btn-outline-secondary d-none" type="button" title="Hide finished downloads">
+                Clear finished
+              </button>
+            </div>
+          </div>
+          <div id="mod-jobs-list" class="mt-2"></div>
+        </div>
+
         <!-- Install progress -->
         <div id="install-progress" class="card-panel d-none mb-3">
           <div class="panel-header"><i class="fa fa-spinner fa-spin me-2"></i>Installing…</div>

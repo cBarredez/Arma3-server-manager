@@ -243,6 +243,7 @@ function showApp() {
   initServerControls();
   initRconControls();
   startHeadlessStatusPolling();
+  refreshModJobs(); // shows downloads already running after a page reload
   const route = routeFromHash();
   const requestedView = route.view || localStorage.getItem('a3mgr.view') || 'dashboard';
   loadView(VIEWS.includes(requestedView) ? requestedView : 'dashboard', false, route.filePath || null);
@@ -319,7 +320,11 @@ function loadView(name, pushState = true, filePath = null) {
 // SOCKET.IO
 // ════════════════════════════════════════════════════════════════════════════════
 function initSocket() {
-  const pollStatus = () => GET('/api/server/status').then(updateServerStatus).catch(() => {});
+  const pollStatus = () => GET('/api/server/status').then(d => {
+    updateServerStatus(d);
+    // The pre-start update check downloads Workshop mods; follow it even when started from the dashboard.
+    if (d.stage === 'updating_mods' && !modJobs.active && !modJobs.timer && !modJobs.inFlight) refreshModJobs();
+  }).catch(() => {});
   pollStatus();
   setInterval(pollStatus, 2000);
 
@@ -1073,12 +1078,8 @@ async function loadMods() {
     updateSteamCredentialSummary(s);
     if (s.login) updateSteamCmdState(s.login);
   }).catch(() => {});
-  try {
-    const mods = await GET('/api/mods');
-    renderModList(mods);
-  } catch (e) {
-    container.innerHTML = `<div class="text-danger text-center py-4">${e.message}</div>`;
-  }
+  await loadInstalledMods({ sync: true });
+  refreshModJobs();
 
   // Single mod install
   document.getElementById('btn-install-mod').onclick = async () => {
@@ -1086,8 +1087,9 @@ async function loadMods() {
     if (!id || !/^\d+$/.test(id)) { toast('Enter a valid Workshop ID', 'error'); return; }
     try {
       const result = await POST('/api/mods/install', { workshopId: id });
-      toast(result.queued ? `Mod ${id} queued for install` : `Mod ${id} is already installed`);
+      toast(installQueuedMessage(result, `Mod ${id}`));
       document.getElementById('mod-id-input').value = '';
+      refreshModJobs();
     } catch (e) { handleSteamLoginRequired(e); }
   };
 
@@ -1107,6 +1109,186 @@ async function loadMods() {
   };
 
   document.getElementById('btn-refresh-mods').onclick = () => loadMods();
+}
+
+// Installed mods. `sync` reconciles the list with the files on disk (fixes broken links, adds folders uploaded
+// by hand, forgets mods whose folder is gone). A plain read never changes anything on the server.
+async function loadInstalledMods({ sync = false } = {}) {
+  const container = document.getElementById('mod-list-container');
+  try {
+    if (sync) {
+      const result = await POST('/api/mods/sync');
+      renderModList(result.mods);
+      const fixed = (result.linksFixed || 0) + (result.repaired || 0);
+      if (fixed) toast(`Repaired ${fixed} mod ${fixed === 1 ? 'entry' : 'entries'} that pointed to the wrong place`, 'warning');
+    } else {
+      renderModList(await GET('/api/mods'));
+    }
+  } catch (e) {
+    container.innerHTML = `<div class="text-danger text-center py-4">${escHtml(e.message)}</div>`;
+  }
+}
+
+function installQueuedMessage(result, subject = 'Mods') {
+  const parts = [];
+  if (result.queued) parts.push(`${result.queued} queued for download`);
+  if (result.alreadyQueued) parts.push(`${result.alreadyQueued} already downloading`);
+  if (result.alreadyInstalled) parts.push(`${result.alreadyInstalled} already installed`);
+  if (!parts.length) return `${subject}: nothing to download`;
+  return result.queued || result.alreadyQueued
+    ? `${subject}: ${parts.join(', ')}. Progress is shown under Workshop downloads.`
+    : `${subject}: ${parts.join(', ')}`;
+}
+
+// ─── Workshop download jobs ───────────────────────────────────────────────────
+// Polls only while something is queued or downloading, then stops and announces the result once.
+// A single polling chain: calls made while a request is in flight just ask for one more refresh afterwards,
+// so overlapping triggers (page load, opening Mods, install clicks, status poll) never start parallel loops.
+const modJobs = { timer: null, active: false, since: 0, inFlight: false, again: false };
+
+async function refreshModJobs() {
+  if (modJobs.inFlight) { modJobs.again = true; return; }
+  modJobs.inFlight = true;
+  clearTimeout(modJobs.timer);
+  modJobs.timer = null;
+  try {
+    let snapshot;
+    try {
+      snapshot = await GET('/api/mods/jobs');
+    } catch {
+      modJobs.timer = setTimeout(refreshModJobs, 5000);
+      return;
+    }
+    renderModJobs(snapshot);
+    updateModsNavBadge(snapshot);
+
+    if (snapshot.active) {
+      if (!modJobs.active) { modJobs.active = true; modJobs.since = Date.now() - 1000; }
+      modJobs.timer = setTimeout(refreshModJobs, 2000);
+    } else if (modJobs.active) {
+      modJobs.active = false;
+      announceFinishedModJobs(snapshot.jobs);
+      if (state.view === 'mods') { loadInstalledMods(); loadModlists(); }
+    }
+  } finally {
+    modJobs.inFlight = false;
+    if (modJobs.again) { modJobs.again = false; refreshModJobs(); }
+  }
+}
+
+function announceFinishedModJobs(jobs) {
+  const finished = jobs.filter(job => job.source === 'install' && job.finishedAt && Date.parse(job.finishedAt) >= modJobs.since);
+  if (!finished.length) return;
+  const done = finished.filter(job => job.state === 'done').length;
+  const failed = finished.length - done;
+  if (!failed) toast(`${done} ${done === 1 ? 'mod' : 'mods'} installed`);
+  else toast(`${done} installed, ${failed} failed. See Workshop downloads on the Mods page.`, 'warning');
+}
+
+function updateModsNavBadge(snapshot) {
+  const link = document.querySelector('.nav-link[data-view="mods"]');
+  if (!link) return;
+  let badge = link.querySelector('.nav-badge');
+  const busy = snapshot.jobs.filter(job => ['queued', 'downloading', 'retrying'].includes(job.state)).length;
+  if (!busy) { badge?.remove(); return; }
+  if (!badge) {
+    badge = document.createElement('span');
+    badge.className = 'nav-badge';
+    link.appendChild(badge);
+  }
+  badge.textContent = busy;
+  badge.title = `${busy} Workshop ${busy === 1 ? 'download' : 'downloads'} in progress`;
+}
+
+const MOD_JOB_PRESENTATION = {
+  queued:      { icon: 'fa-clock',               label: () => 'Waiting' },
+  downloading: { icon: 'fa-spinner fa-spin',     label: () => 'Downloading' },
+  retrying:    { icon: 'fa-rotate',              label: job => `Retrying (attempt ${job.attempt} of ${job.maxAttempts})` },
+  done:        { icon: 'fa-circle-check',        label: job => job.source === 'startup-check' ? 'Up to date' : 'Installed' },
+  failed:      { icon: 'fa-circle-xmark',        label: () => 'Failed' },
+};
+
+function renderModJobRow(job) {
+  const view = MOD_JOB_PRESENTATION[job.state] || MOD_JOB_PRESENTATION.queued;
+  return `
+    <div class="mod-job-row is-${escAttr(job.state)}">
+      <i class="fa ${view.icon} mod-job-icon" aria-hidden="true"></i>
+      <div>
+        <span class="mod-name">${escHtml(job.name)}</span>
+        <a class="mod-id ms-2" href="https://steamcommunity.com/sharedfiles/filedetails/?id=${escAttr(job.workshopId)}" target="_blank" rel="noopener">${escHtml(job.workshopId)}</a>
+      </div>
+      <span class="mod-job-state">${escHtml(view.label(job))}</span>
+      ${job.message ? `<div class="mod-job-message">${escHtml(job.message)}</div>` : ''}
+    </div>`;
+}
+
+function renderModJobs(snapshot) {
+  const panel = document.getElementById('mod-jobs-panel');
+  const list = document.getElementById('mod-jobs-list');
+  if (!panel || !list) return;
+  const jobs = snapshot.jobs || [];
+  panel.classList.toggle('d-none', jobs.length === 0);
+  if (!jobs.length) { list.innerHTML = ''; return; }
+
+  const count = state => jobs.filter(job => job.state === state).length;
+  const summary = [
+    [count('downloading') + count('retrying'), 'downloading'],
+    [count('queued'), 'waiting'],
+    [count('failed'), 'failed'],
+    [count('done'), 'done'],
+  ].filter(([n]) => n > 0).map(([n, label]) => `${n} ${label}`).join(' · ');
+  document.getElementById('mod-jobs-summary').textContent = summary;
+  document.getElementById('btn-clear-mod-jobs').classList.toggle('d-none', count('done') + count('failed') === 0);
+
+  // Installs are listed one by one; the pre-start update check is one collapsible line so dozens of
+  // "up to date" mods don't bury the downloads the admin actually asked for.
+  const installs = jobs.filter(job => job.source !== 'startup-check');
+  const checks = jobs.filter(job => job.source === 'startup-check');
+  let html = installs.map(renderModJobRow).join('');
+  if (checks.length) {
+    const checkFailed = checks.filter(job => job.state === 'failed').length;
+    const checkBusy = checks.filter(job => ['queued', 'downloading', 'retrying'].includes(job.state)).length;
+    const upToDate = checks.filter(job => job.state === 'done').length;
+    const parts = [
+      checkBusy ? `${checkBusy} checking` : '',
+      upToDate ? `${upToDate} up to date` : '',
+      checkFailed ? `${checkFailed} couldn't be checked` : '',
+    ].filter(Boolean).join(' · ');
+    const open = checkFailed > 0 ? 'open' : '';
+    html += `
+      <details class="mod-job-group" ${open}>
+        <summary>Update check before server start: ${escHtml(parts)}</summary>
+        <div class="mod-job-list">${checks.map(renderModJobRow).join('')}</div>
+      </details>`;
+  }
+  // Keep an expanded group expanded across refreshes.
+  const wasOpen = list.querySelector('.mod-job-group')?.open;
+  list.innerHTML = html;
+  const group = list.querySelector('.mod-job-group');
+  if (group && wasOpen) group.open = true;
+
+  document.getElementById('btn-clear-mod-jobs').onclick = async () => {
+    try {
+      await DELETE('/api/mods/jobs');
+      refreshModJobs();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+}
+
+// Shared confirmation copy for anything that deletes mod files from disk.
+function describeRemoval(bytes, usedBy) {
+  const lines = [`Frees about ${fmtBytes(bytes)} of disk space.`];
+  if (usedBy?.length) lines.push(`Used by modlist${usedBy.length === 1 ? '' : 's'}: ${usedBy.join(', ')}. ${usedBy.length === 1 ? 'It' : 'They'} will show it as missing.`);
+  lines.push('This deletes the files from the server and can\'t be undone.');
+  return lines.join('\n');
+}
+
+// Messages can contain mod names taken from uploaded presets, and toast() renders HTML, so escape them.
+function modRemovalError(e) {
+  if (e.code === 'server_running' || e.code === 'mod_busy') return toast(escHtml(e.message), 'warning');
+  const details = Array.isArray(e.data?.details) ? e.data.details
+    : Array.isArray(e.data?.failed) ? e.data.failed.flatMap(item => item.errors || []) : [];
+  toast(escHtml(details[0] ? `${e.message} (${details[0]})` : e.message), 'error');
 }
 
 async function loadCreatorDlcs() {
@@ -1602,9 +1784,10 @@ function renderModlists(stateData) {
   container.querySelectorAll('[data-install-missing]').forEach(btn => {
     btn.onclick = async () => {
       try {
-        const { queued } = await POST(`/api/modlists/${btn.dataset.installMissing}/install-missing`);
-        toast(queued ? `${queued} missing mods queued` : 'All mods are already installed');
-      } catch (e) { toast(e.message, 'error'); }
+        const result = await POST(`/api/modlists/${btn.dataset.installMissing}/install-missing`);
+        toast(result.queued || result.alreadyQueued ? installQueuedMessage(result, 'Missing mods') : 'All mods in this modlist are already installed');
+        refreshModJobs();
+      } catch (e) { handleSteamLoginRequired(e); }
     };
   });
 
@@ -1621,13 +1804,32 @@ function renderModlists(stateData) {
 
   container.querySelectorAll('[data-delete-modlist-mods]').forEach(btn => {
     btn.onclick = async () => {
-      if (!confirm('Delete this modlist AND all installed mods that belong to it? Stop the game server first.')) return;
+      const id = btn.dataset.deleteModlistMods;
+      btn.disabled = true;
       try {
-        const result = await DELETE(`/api/modlists/${btn.dataset.deleteModlistMods}?deleteMods=true`);
-        toast(`Modlist deleted. ${result.deletedMods} installed mods removed.`);
+        // Show exactly what will go before asking: sizes, and which mods stay because another modlist uses them.
+        const preview = await GET(`/api/modlists/${id}/removal-preview`);
+        const lines = [`Delete the modlist "${preview.name}" and its mods?`, ''];
+        lines.push(preview.remove.length
+          ? `${preview.remove.length} ${preview.remove.length === 1 ? 'mod' : 'mods'} will be deleted, freeing about ${fmtBytes(preview.totalBytes)}.`
+          : 'No mods will be deleted: every installed mod in it is also used by another modlist.');
+        if (preview.keptShared.length) {
+          lines.push(`${preview.keptShared.length} shared ${preview.keptShared.length === 1 ? 'mod stays' : 'mods stay'} installed because other modlists use ${preview.keptShared.length === 1 ? 'it' : 'them'}:`);
+          preview.keptShared.slice(0, 8).forEach(mod => lines.push(`  • ${mod.name} (${mod.usedBy.join(', ')})`));
+          if (preview.keptShared.length > 8) lines.push(`  • …and ${preview.keptShared.length - 8} more`);
+        }
+        lines.push('', 'Deleted files can\'t be recovered. The game server must be stopped.');
+        if (!confirm(lines.join('\n'))) return;
+
+        const result = await DELETE(`/api/modlists/${id}?deleteMods=true`);
+        toast(escHtml(`Modlist deleted. ${result.deletedMods} ${result.deletedMods === 1 ? 'mod' : 'mods'} removed, ${fmtBytes(result.freedBytes)} freed${result.keptShared?.length ? `, ${result.keptShared.length} shared kept` : ''}.`));
+      } catch (e) {
+        modRemovalError(e);
+      } finally {
+        btn.disabled = false;
         loadModlists();
-        loadMods();
-      } catch (e) { toast(e.message, 'error'); }
+        loadInstalledMods();
+      }
     };
   });
 }
@@ -1678,15 +1880,21 @@ function renderModList(mods) {
     });
   });
 
-  // Delete
+  // Delete: preview size and modlist usage first, then delete files and only then the list entry.
   container.querySelectorAll('[data-del-mod]').forEach(btn => {
     btn.addEventListener('click', async () => {
-      if (!confirm('Remove this mod?')) return;
+      btn.disabled = true;
       try {
-        await DELETE(`/api/mods/${btn.dataset.delMod}`);
-        toast('Mod removed');
-        loadMods();
-      } catch (e) { toast(e.message, 'error'); }
+        const preview = await GET(`/api/mods/${btn.dataset.delMod}/removal-preview`);
+        if (!confirm(`Delete ${preview.name}?\n\n${describeRemoval(preview.bytes, preview.usedByModlists)}`)) return;
+        const result = await DELETE(`/api/mods/${btn.dataset.delMod}`);
+        toast(escHtml(`${preview.name} deleted. ${fmtBytes(result.freedBytes)} freed.`));
+      } catch (e) {
+        modRemovalError(e);
+      } finally {
+        btn.disabled = false;
+        loadInstalledMods();
+      }
     });
   });
 }
@@ -1759,9 +1967,10 @@ function showPresetPreview(mods, savedPath = '') {
     try {
       const saved = await saveCurrentModlist(selected);
       if (!saved) return; // no name entered — user was prompted, don't install without saving
-      const { queued, alreadyInstalled } = await POST('/api/mods/install-batch', { mods: selected });
-      toast(`Modlist saved: ${saved.name}. ${queued ? `${queued} missing mods queued; ${alreadyInstalled || 0} already installed` : 'All selected mods are already installed'}`);
+      const result = await POST('/api/mods/install-batch', { mods: selected });
+      toast(escHtml(`Modlist saved: ${saved.name}. ${result.queued || result.alreadyQueued ? installQueuedMessage(result, 'Mods') : 'All selected mods are already installed.'}`));
       panel.classList.add('d-none');
+      refreshModJobs();
     } catch (e) { handleSteamLoginRequired(e); }
     finally { btn.disabled = false; }
   };

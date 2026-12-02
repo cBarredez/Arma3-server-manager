@@ -163,8 +163,8 @@ public static class ApiEndpoints
             });
         });
         
-        api.MapPost("/server/start", async (RuntimeState runtime, ServerLifecycleCoordinator lifecycle, PlayerActivityService activity) =>
-            await StartServerAsync(cfg, paths, store, runtime, lifecycle, activity));
+        api.MapPost("/server/start", async (RuntimeState runtime, ServerLifecycleCoordinator lifecycle, PlayerActivityService activity, ModJobRegistry jobs) =>
+            await StartServerAsync(cfg, paths, store, runtime, lifecycle, activity, jobs));
 
         api.MapPost("/server/stop", async (ServerLifecycleCoordinator lifecycle, BattlEyeRconClient rcon) =>
         {
@@ -175,9 +175,9 @@ public static class ApiEndpoints
             return Results.Json(new { ok = true, status = result.Status });
         });
 
-        api.MapPost("/server/restart", async (RuntimeState runtime, ServerLifecycleCoordinator lifecycle, BattlEyeRconClient rcon, PlayerActivityService activity) =>
+        api.MapPost("/server/restart", async (RuntimeState runtime, ServerLifecycleCoordinator lifecycle, BattlEyeRconClient rcon, PlayerActivityService activity, ModJobRegistry jobs) =>
         {
-            var result = await StartServerAsync(cfg, paths, store, runtime, lifecycle, activity, restart: true);
+            var result = await StartServerAsync(cfg, paths, store, runtime, lifecycle, activity, jobs, restart: true);
             if (result is IStatusCodeHttpResult { StatusCode: StatusCodes.Status202Accepted }) await rcon.DisconnectAsync();
             return result;
         });
@@ -330,27 +330,53 @@ public static class ApiEndpoints
             return Results.File(bytes, "text/csv", $"session-{runId}.csv");
         });
 
-        api.MapGet("/mods", async () => Results.Json(await store.SyncAndGetModsAsync(cfg.Arma3Dir)));
+        // Plain read: no filesystem scan and no writes. Reconciling with disk is the explicit POST /mods/sync below.
+        api.MapGet("/mods", async () => Results.Json(await store.GetModsAsync()));
+        api.MapPost("/mods/sync", async () =>
+        {
+            var result = await store.SyncModsAsync(cfg);
+            return Results.Json(new { mods = result.Mods, result.Added, result.Pruned, result.LinksFixed, result.Repaired });
+        });
+        api.MapGet("/mods/jobs", (ModJobRegistry jobs) => Results.Json(jobs.Snapshot()));
+        api.MapDelete("/mods/jobs", (ModJobRegistry jobs) => Results.Json(new { cleared = jobs.ClearFinished() }));
         api.MapPut("/mods/{id}", async (string id, ModUpdate req) =>
         {
             var mod = await store.SetModActiveAsync(id, req.Active);
             return mod is null ? Results.Json(new { error = "Mod not found" }, statusCode: 404) : Results.Json(mod);
         });
-        api.MapDelete("/mods/{id}", async (string id) =>
+        api.MapGet("/mods/{id}/removal-preview", async (string id) =>
         {
-            var mod = await store.DeleteModAsync(id);
-            if (mod is null) return Results.Json(new { error = "Mod not found" }, statusCode: 404);
-            await DeleteModFilesAndIndexAsync(cfg, store, mod);
-            return Results.Json(new { ok = true });
+            var mod = await store.GetModAsync(id);
+            return mod is null
+                ? Results.Json(new { error = "Mod not found" }, statusCode: 404)
+                : Results.Json(await ModRemoval.PreviewAsync(cfg, store, mod));
         });
-        api.MapPost("/mods/install", async (InstallModRequest req, RuntimeState runtime) =>
+        api.MapDelete("/mods/{id}", async (string id, ServerLifecycleCoordinator lifecycle, ModJobRegistry jobs) =>
+        {
+            if (await ServerBlocksModRemovalAsync(lifecycle) is { } blocked) return blocked;
+            var mod = await store.GetModAsync(id);
+            if (mod is null) return Results.Json(new { error = "Mod not found" }, statusCode: 404);
+            var workshopId = ModRemoval.ResolveWorkshopId(cfg, mod);
+            if (workshopId is not null && jobs.IsBusy(workshopId))
+                return Results.Json(new { error = $"{mod.Name} is still downloading. Wait for the download to finish, then remove it.", code = "mod_busy" }, statusCode: 409);
+            var outcome = await ModRemoval.RemoveAsync(cfg, store, mod);
+            return outcome.Removed
+                ? Results.Json(new { ok = true, freedBytes = outcome.FreedBytes })
+                : Results.Json(new
+                {
+                    error = $"Couldn't delete every file of {mod.Name}. It stays in the list so you can try again.",
+                    code = "mod_delete_failed",
+                    details = outcome.Errors
+                }, statusCode: 500);
+        });
+        api.MapPost("/mods/install", async (InstallModRequest req, RuntimeState runtime, ModJobRegistry jobs) =>
         {
             var presetMod = new PresetMod(req.Name ?? $"@{req.WorkshopId}", req.WorkshopId);
-            return await QueueWorkshopModsAsync(cfg, store, paths, runtime, [presetMod]);
+            return await QueueWorkshopModsAsync(cfg, store, paths, runtime, jobs, [presetMod]);
         });
-        api.MapPost("/mods/install-batch", async (InstallBatchRequest req, RuntimeState runtime) =>
+        api.MapPost("/mods/install-batch", async (InstallBatchRequest req, RuntimeState runtime, ModJobRegistry jobs) =>
         {
-            return await QueueWorkshopModsAsync(cfg, store, paths, runtime, req.Mods);
+            return await QueueWorkshopModsAsync(cfg, store, paths, runtime, jobs, req.Mods);
         });
         api.MapPost("/mods/preset", async (HttpRequest request) =>
         {
@@ -394,19 +420,75 @@ public static class ApiEndpoints
             if (current.ActiveModlistId != id) return Results.Json(new { error = "Modlist is not active" }, statusCode: 409);
             return Results.Json(await store.DeactivateModlistAsync(id));
         });
-        api.MapPost("/modlists/{id}/install-missing", async (string id, RuntimeState runtime) =>
+        api.MapPost("/modlists/{id}/install-missing", async (string id, RuntimeState runtime, ModJobRegistry jobs) =>
         {
             var list = (await store.GetModlistsAsync()).Lists.FirstOrDefault(item => item.Id == id);
             return list is null
                 ? Results.Json(new { error = "Modlist not found" }, statusCode: 404)
-                : await QueueWorkshopModsAsync(cfg, store, paths, runtime, list.Mods);
+                : await QueueWorkshopModsAsync(cfg, store, paths, runtime, jobs, list.Mods);
         });
-        api.MapDelete("/modlists/{id}", async (string id, bool? deleteMods) =>
+        api.MapGet("/modlists/{id}/removal-preview", async (string id) =>
         {
-            var deleting = deleteMods == true ? await store.DeleteModsForModlistAsync(id) : [];
-            foreach (var mod in deleting) await DeleteModFilesAndIndexAsync(cfg, store, mod);
+            var plan = await store.GetModlistRemovalPlanAsync(id);
+            if (plan is null) return Results.Json(new { error = "Modlist not found" }, statusCode: 404);
+            var remove = new List<ModRemovalPreview>();
+            foreach (var mod in plan.Remove) remove.Add(await ModRemoval.PreviewAsync(cfg, store, mod));
+            return Results.Json(new
+            {
+                name = plan.ModlistName,
+                remove,
+                keptShared = plan.KeptShared.Select(shared => new { shared.Mod.Name, shared.Mod.WorkshopId, shared.UsedBy }),
+                totalBytes = remove.Sum(item => item.Bytes)
+            });
+        });
+        api.MapDelete("/modlists/{id}", async (string id, bool? deleteMods, ServerLifecycleCoordinator lifecycle, ModJobRegistry jobs) =>
+        {
+            if (deleteMods != true)
+            {
+                await store.DeleteModlistAsync(id);
+                return Results.Json(new { ok = true, deletedMods = 0 });
+            }
+
+            if (await ServerBlocksModRemovalAsync(lifecycle) is { } blocked) return blocked;
+            var plan = await store.GetModlistRemovalPlanAsync(id);
+            if (plan is null) return Results.Json(new { error = "Modlist not found" }, statusCode: 404);
+            var busy = plan.Remove.Select(mod => ModRemoval.ResolveWorkshopId(cfg, mod)).Where(value => value is not null && jobs.IsBusy(value)).ToList();
+            if (busy.Count > 0)
+                return Results.Json(new { error = $"{busy.Count} mods of this modlist are still downloading. Wait for them to finish, then try again.", code = "mod_busy" }, statusCode: 409);
+
+            // Mods that another modlist also uses are kept. Each mod is removed on its own: one failure no longer
+            // aborts the rest, and the modlist is kept until every one of its mods is really gone.
+            var removed = 0;
+            long freedBytes = 0;
+            var failed = new List<object>();
+            foreach (var mod in plan.Remove)
+            {
+                try
+                {
+                    var outcome = await ModRemoval.RemoveAsync(cfg, store, mod);
+                    if (outcome.Removed) { removed++; freedBytes += outcome.FreedBytes; }
+                    else failed.Add(new { mod.Name, mod.WorkshopId, errors = outcome.Errors });
+                }
+                catch (Exception exception)
+                {
+                    failed.Add(new { mod.Name, mod.WorkshopId, errors = new[] { exception.Message } });
+                }
+            }
+            var keptShared = plan.KeptShared.Select(shared => new { shared.Mod.Name, shared.Mod.WorkshopId, shared.UsedBy }).ToList();
+
+            if (failed.Count > 0)
+                return Results.Json(new
+                {
+                    error = $"Couldn't delete {failed.Count} of {plan.Remove.Count} mods. The modlist was kept so you can try again.",
+                    code = "modlist_delete_partial",
+                    deletedMods = removed,
+                    freedBytes,
+                    failed,
+                    keptShared
+                }, statusCode: 500);
+
             await store.DeleteModlistAsync(id);
-            return Results.Json(new { ok = true, deletedMods = deleting.Count });
+            return Results.Json(new { ok = true, deletedMods = removed, freedBytes, keptShared });
         });
         
         api.MapGet("/files", async (string? path, bool? refresh) =>
@@ -467,22 +549,33 @@ public static class ApiEndpoints
             await store.InvalidateFileIndexDirAsync(PathGuard.Relative(cfg.Arma3Dir, target));
             return Results.Json(new { ok = true, uploaded });
         });
-        api.MapDelete("/files", async (string path) =>
+        api.MapDelete("/files", async (string path, ServerLifecycleCoordinator lifecycle) =>
         {
             var target = PathGuard.Resolve(cfg.Arma3Dir, path);
             if (Path.GetFullPath(target) == Path.GetFullPath(cfg.Arma3Dir))
                 return Results.Json(new { error = "Cannot delete server root" }, statusCode: 400);
             if (ProtectedFiles.IsProtected(PathGuard.Relative(cfg.Arma3Dir, target))) return Results.Json(new { error = "Protected file" }, statusCode: 403);
-            if (Directory.Exists(target)) Directory.Delete(target, true);
+            if (IsModPath(cfg, target) && await ServerBlocksModRemovalAsync(lifecycle) is { } blocked) return blocked;
+            // EntryExists also sees a broken "@id" link, which Directory.Exists reports as missing.
+            if (WorkshopStorage.EntryExists(target))
+            {
+                var errors = WorkshopStorage.DeleteLocal(target);
+                if (errors.Count > 0)
+                {
+                    await store.RemoveFileIndexForDeletedPathAsync(PathGuard.Relative(cfg.Arma3Dir, target));
+                    return Results.Json(new { error = "Couldn't delete everything", details = errors }, statusCode: 500);
+                }
+            }
             else if (File.Exists(target)) File.Delete(target);
             var removedMods = await store.RemoveModsForDeletedPathAsync(target);
             await store.RemoveFileIndexForDeletedPathAsync(PathGuard.Relative(cfg.Arma3Dir, target));
             return Results.Json(new { ok = true, removedMods });
         });
 
-        api.MapPut("/files/rename", async (FileRenameRequest req) =>
+        api.MapPut("/files/rename", async (FileRenameRequest req, ServerLifecycleCoordinator lifecycle) =>
         {
             var source = PathGuard.Resolve(cfg.Arma3Dir, req.Path);
+            if (IsModPath(cfg, source) && await ServerBlocksModRemovalAsync(lifecycle) is { } blocked) return blocked;
             var newName = Path.GetFileName(req.NewName?.Trim() ?? "");
             if (string.IsNullOrWhiteSpace(newName) || newName.Contains('/') || newName.Contains('\\') || newName == "." || newName == "..")
                 return Results.Json(new { error = "Invalid name" }, statusCode: 400);
@@ -492,6 +585,8 @@ public static class ApiEndpoints
             var dest = Path.GetFullPath(Path.Combine(parent, newName));
             if (!dest.StartsWith(Path.GetFullPath(cfg.Arma3Dir), StringComparison.OrdinalIgnoreCase))
                 return Results.Json(new { error = "Access denied" }, statusCode: 403);
+            // Renaming something TO "@name" creates a mod folder the next sync would register.
+            if (IsModPath(cfg, dest) && await ServerBlocksModRemovalAsync(lifecycle) is { } destinationBlocked) return destinationBlocked;
             if (Path.Exists(dest) && !string.Equals(source, dest, StringComparison.OrdinalIgnoreCase))
                 return Results.Json(new { error = "A file or folder with that name already exists" }, statusCode: 409);
             if (Directory.Exists(source)) Directory.Move(source, dest);
@@ -651,6 +746,28 @@ public static class ApiEndpoints
     }
 
     static bool LifecycleOwnsServer(ServerLifecycleStatus status) => status.Phase is not ("stopped" or "faulted");
+
+    /// <summary>
+    /// Removing mod files under a running (or starting) server can crash the mission, so it needs the server stopped.
+    /// Installing new mods stays allowed: it only adds folders the running server does not use.
+    /// </summary>
+    static async Task<IResult?> ServerBlocksModRemovalAsync(ServerLifecycleCoordinator lifecycle) =>
+        LifecycleOwnsServer(await lifecycle.GetStatusAsync())
+            ? Results.Json(new
+            {
+                error = "Stop the game server before removing or renaming mods. Deleting files a running server uses can crash the mission.",
+                code = "server_running"
+            }, statusCode: 409)
+            : null;
+
+    /// <summary>True for an "@..." folder (or anything inside one), the Workshop downloads, or a folder that contains them.</summary>
+    static bool IsModPath(AppConfig cfg, string fullPath)
+    {
+        var relative = PathGuard.Relative(cfg.Arma3Dir, fullPath);
+        if (relative.Split('/')[0].StartsWith('@')) return true;
+        var contentRoot = WorkshopStorage.ContentRoot(cfg);
+        return PathGuard.IsSameOrInside(fullPath, contentRoot) || PathGuard.IsSameOrInside(contentRoot, fullPath);
+    }
     
     static async ValueTask<object?> AuthFilter(EndpointFilterInvocationContext ctx, EndpointFilterDelegate next)
     {
@@ -712,7 +829,7 @@ public static class ApiEndpoints
         .Select(group => group.First() with { Installed = WorkshopStorage.IsInstalled(cfg, group.Key) })
         .ToList();
 
-    static async Task<IResult> QueueWorkshopModsAsync(AppConfig cfg, SqliteStore store, ServerPaths paths, RuntimeState runtime, IEnumerable<PresetMod> requested)
+    static async Task<IResult> QueueWorkshopModsAsync(AppConfig cfg, SqliteStore store, ServerPaths paths, RuntimeState runtime, ModJobRegistry jobs, IEnumerable<PresetMod> requested)
     {
         var mods = WithInstallStatus(cfg, requested);
         if (mods.Count == 0) return Results.Json(new { error = "No valid Workshop IDs" }, statusCode: 400);
@@ -720,21 +837,31 @@ public static class ApiEndpoints
         var installed = mods.Where(mod => mod.Installed).ToList();
         if (installed.Count > 0) await FinalizeWorkshopModsAsync(cfg, store, installed);
         var missing = mods.Where(mod => !mod.Installed).ToList();
-        if (missing.Count == 0) return Results.Json(new { ok = true, queued = 0, alreadyInstalled = installed.Count });
+        if (missing.Count == 0) return Results.Json(new { ok = true, queued = 0, alreadyQueued = 0, alreadyInstalled = installed.Count });
 
         var auth = await store.GetSteamAuthAsync();
         var user = ResolvedSteamUser(cfg, auth);
         if (!SteamCmdSession.HasCachedLogin(user)) return SteamLoginRequired(user);
-        _ = Task.Run(async () =>
+
+        // Ids already queued or downloading are skipped, so a double click or a second tab cannot queue them twice.
+        var accepted = jobs.TryQueue(missing, "install");
+        if (accepted.Count > 0)
         {
-            try
+            _ = Task.Run(async () =>
             {
-                var failed = await DownloadWorkshopModsWithRetriesAsync(cfg, store, paths, runtime, auth, missing, "mods:batch");
-                if (failed.Count > 0) runtime.Push("stderr", $"Workshop mods failed after retries: {string.Join(", ", failed.Select(mod => mod.WorkshopId))}");
-            }
-            catch (Exception exception) { runtime.Push("stderr", $"Workshop download failed: {exception.Message}"); }
-        });
-        return Results.Json(new { ok = true, queued = missing.Count, alreadyInstalled = installed.Count });
+                try
+                {
+                    var failed = await DownloadWorkshopModsWithRetriesAsync(cfg, store, paths, runtime, auth, accepted, "mods:batch", jobs);
+                    if (failed.Count > 0) runtime.Push("stderr", $"Workshop mods failed after retries: {string.Join(", ", failed.Select(mod => mod.WorkshopId))}");
+                }
+                catch (Exception exception)
+                {
+                    jobs.FailActive(accepted.Select(mod => mod.WorkshopId), $"The download stopped unexpectedly: {exception.Message}");
+                    runtime.Push("stderr", $"Workshop download failed: {exception.Message}");
+                }
+            });
+        }
+        return Results.Json(new { ok = true, queued = accepted.Count, alreadyQueued = missing.Count - accepted.Count, alreadyInstalled = installed.Count });
     }
     
     static async Task<int> FinalizeWorkshopModsAsync(AppConfig cfg, SqliteStore store, IEnumerable<PresetMod> mods)
@@ -762,54 +889,75 @@ public static class ApiEndpoints
         return completed;
     }
 
-    static async Task DeleteModFilesAndIndexAsync(AppConfig cfg, SqliteStore store, Mod mod)
-    {
-        if (!string.IsNullOrWhiteSpace(mod.WorkshopId))
-        {
-            var reference = WorkshopStorage.Reference(cfg, mod.WorkshopId);
-            var source = WorkshopStorage.Source(cfg, mod.WorkshopId);
-            WorkshopStorage.Delete(cfg, mod.WorkshopId);
-            await store.RemoveFileIndexForDeletedPathAsync(PathGuard.Relative(cfg.Arma3Dir, reference));
-            await store.RemoveFileIndexForDeletedPathAsync(PathGuard.Relative(cfg.Arma3Dir, source));
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(mod.Path)) return;
-        if (Directory.Exists(mod.Path)) Directory.Delete(mod.Path, true);
-        await store.RemoveFileIndexForDeletedPathAsync(PathGuard.Relative(cfg.Arma3Dir, mod.Path));
-    }
-
     static async Task<List<PresetMod>> DownloadWorkshopModsWithRetriesAsync(
         AppConfig cfg, SqliteStore store, ServerPaths paths, RuntimeState runtime, SteamAuth? auth,
-        IReadOnlyCollection<PresetMod> requested, string kind, CancellationToken cancellationToken = default)
+        IReadOnlyCollection<PresetMod> requested, string kind, IModJobTracker? jobs = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var mods = requested.GroupBy(mod => mod.WorkshopId).Select(group => group.First()).ToList();
-        var initial = await runtime.RunTaskCaptureAsync(paths.SteamCmd, WorkshopDownloadArgs(cfg, auth, mods), $"{kind}:{mods.Count}");
-        cancellationToken.ThrowIfCancellationRequested();
-        var failed = FailedWorkshopMods(cfg, mods, initial);
-        await FinalizeWorkshopModsAsync(cfg, store, mods.Where(mod => failed.All(item => item.WorkshopId != mod.WorkshopId)));
-
-        var remaining = new List<PresetMod>();
-        foreach (var mod in failed)
+        var ids = mods.Select(mod => mod.WorkshopId).ToList();
+        var delays = new[] { 2, 5, 15 };
+        var maxAttempts = delays.Length + 1;
+        try
         {
-            var downloaded = false;
-            var delays = new[] { 2, 5, 15 };
-            for (var attempt = 0; attempt < delays.Length; attempt++)
+            var initial = await runtime.RunTaskCaptureAsync(paths.SteamCmd, WorkshopDownloadArgs(cfg, auth, mods), $"{kind}:{mods.Count}",
+                onStart: () => jobs?.MarkDownloading(ids));
+            cancellationToken.ThrowIfCancellationRequested();
+            var failed = FailedWorkshopMods(cfg, mods, initial);
+            var reasons = WorkshopFailureReasons(initial);
+            var succeeded = mods.Where(mod => failed.All(item => item.WorkshopId != mod.WorkshopId)).ToList();
+            await FinalizeWorkshopModsAsync(cfg, store, succeeded);
+            jobs?.MarkDone(succeeded.Select(mod => mod.WorkshopId));
+            // Retries run one mod at a time; the ones waiting their turn must not keep showing "Downloading".
+            foreach (var mod in failed)
             {
-                runtime.Push("system", $"Workshop {mod.WorkshopId} retry {attempt + 1}/{delays.Length} in {delays[attempt]}s");
-                await Task.Delay(TimeSpan.FromSeconds(delays[attempt]), cancellationToken);
-                var result = await runtime.RunTaskCaptureAsync(paths.SteamCmd, WorkshopDownloadArgs(cfg, auth, [mod]), $"{kind}:retry:{mod.WorkshopId}:{attempt + 1}");
-                cancellationToken.ThrowIfCancellationRequested();
-                if (FailedWorkshopMods(cfg, [mod], result).Count != 0) continue;
-                await FinalizeWorkshopModsAsync(cfg, store, [mod]);
-                runtime.Push("system", $"Workshop {mod.WorkshopId} downloaded successfully after retry {attempt + 1}");
-                downloaded = true;
-                break;
+                reasons.TryGetValue(mod.WorkshopId, out var firstReason);
+                jobs?.MarkRetrying(mod.WorkshopId, 2, maxAttempts, firstReason);
             }
-            if (!downloaded) remaining.Add(mod);
+
+            var remaining = new List<PresetMod>();
+            foreach (var mod in failed)
+            {
+                var downloaded = false;
+                reasons.TryGetValue(mod.WorkshopId, out var reason);
+                for (var attempt = 0; attempt < delays.Length; attempt++)
+                {
+                    jobs?.MarkRetrying(mod.WorkshopId, attempt + 2, maxAttempts, reason);
+                    runtime.Push("system", $"Workshop {mod.WorkshopId} retry {attempt + 1}/{delays.Length} in {delays[attempt]}s");
+                    await Task.Delay(TimeSpan.FromSeconds(delays[attempt]), cancellationToken);
+                    var result = await runtime.RunTaskCaptureAsync(paths.SteamCmd, WorkshopDownloadArgs(cfg, auth, [mod]), $"{kind}:retry:{mod.WorkshopId}:{attempt + 1}",
+                        onStart: () => jobs?.MarkDownloadingAgain(mod.WorkshopId));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (FailedWorkshopMods(cfg, [mod], result).Count != 0)
+                    {
+                        if (WorkshopFailureReasons(result).TryGetValue(mod.WorkshopId, out var latest)) reason = latest;
+                        continue;
+                    }
+                    await FinalizeWorkshopModsAsync(cfg, store, [mod]);
+                    jobs?.MarkDone([mod.WorkshopId]);
+                    runtime.Push("system", $"Workshop {mod.WorkshopId} downloaded successfully after retry {attempt + 1}");
+                    downloaded = true;
+                    break;
+                }
+                if (!downloaded)
+                {
+                    remaining.Add(mod);
+                    jobs?.MarkFailed(mod.WorkshopId, WorkshopFailureMessage(reason, maxAttempts));
+                }
+            }
+            return remaining;
         }
-        return remaining;
+        catch (OperationCanceledException)
+        {
+            jobs?.FailActive(ids, "Cancelled before it finished.");
+            throw;
+        }
+        catch (Exception exception)
+        {
+            // Any failure must release the jobs: an entry stuck "downloading" blocks removing that mod (409 mod_busy).
+            jobs?.FailActive(ids, $"The download stopped unexpectedly: {exception.Message}");
+            throw;
+        }
     }
 
     static string[] WorkshopDownloadArgs(AppConfig cfg, SteamAuth? auth, IEnumerable<PresetMod> mods)
@@ -829,6 +977,42 @@ public static class ApiEndpoints
             .ToHashSet(StringComparer.Ordinal);
         var globalFailure = result.ExitCode != 0 && failedIds.Count == 0;
         return mods.Where(mod => globalFailure || failedIds.Contains(mod.WorkshopId) || !Directory.Exists(WorkshopStorage.Source(cfg, mod.WorkshopId))).ToList();
+    }
+
+    /// <summary>
+    /// Pre-start update check: mods that failed but are already on disk are "stale" (start anyway, warn); mods with
+    /// no files at all are "not installed" (the start must stop).
+    /// </summary>
+    public static (List<PresetMod> NotInstalled, List<PresetMod> Stale) SplitStartupFailures(AppConfig cfg, IEnumerable<PresetMod> failed)
+    {
+        var list = failed.ToList();
+        return (
+            list.Where(mod => !WorkshopStorage.IsInstalled(cfg, mod.WorkshopId)).ToList(),
+            list.Where(mod => WorkshopStorage.IsInstalled(cfg, mod.WorkshopId)).ToList());
+    }
+
+    /// <summary>SteamCMD's own reason per item, from lines like "ERROR! Download item 123 failed (Timeout).".</summary>
+    public static Dictionary<string, string> WorkshopFailureReasons(TaskRunResult result)
+    {
+        var reasons = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (Match match in Regex.Matches(string.Join('\n', result.Output), @"Download item\s+(\d+)\s+failed\s*\(([^)\r\n]*)\)", RegexOptions.IgnoreCase))
+            reasons[match.Groups[1].Value] = match.Groups[2].Value.Trim();
+        return reasons;
+    }
+
+    /// <summary>Turns SteamCMD's terse reason into something an admin can act on.</summary>
+    public static string WorkshopFailureMessage(string? reason, int attempts)
+    {
+        var hint = reason?.ToLowerInvariant() switch
+        {
+            null or "" => "SteamCMD gave no reason. Check Server Logs.",
+            var r when r.Contains("timeout") => "Steam timed out. Try again later.",
+            var r when r.Contains("no subscription") || r.Contains("access denied") =>
+                "This Steam account can't download it. The item may be private, removed, or need a game or DLC the account doesn't own.",
+            var r when r.Contains("disk") || r.Contains("space") => "Not enough disk space.",
+            _ => $"SteamCMD said: {reason}.",
+        };
+        return $"Download failed after {attempts} attempts. {hint}";
     }
 
     static async Task<List<string>> StreamUploadsAsync(HttpRequest request, string target)
@@ -875,6 +1059,7 @@ public static class ApiEndpoints
         RuntimeState runtime,
         ServerLifecycleCoordinator lifecycle,
         PlayerActivityService activity,
+        ModJobRegistry jobs,
         bool restart = false)
     {
         var startup = await store.GetStartupAsync(paths, cfg);
@@ -912,12 +1097,26 @@ public static class ApiEndpoints
                     throw new OperationCanceledException(cancellationToken);
                 runtime.Push("system", $"Checking updates for {workshopMods.Count} active Workshop mods before server start");
                 var checking = workshopMods.Select(mod => new PresetMod(mod.Name, mod.WorkshopId!)).ToList();
-                var failed = await DownloadWorkshopModsWithRetriesAsync(cfg, store, paths, runtime, auth, checking, "mods:startup-check", cancellationToken);
-                if (failed.Count > 0)
+                // Mods the admin is already installing keep their own job entry; this check still makes sure they
+                // are on disk before launch, but only reports progress for the entries it registered itself.
+                var tracker = jobs.Scoped(jobs.TryQueue(checking, "startup-check").Select(mod => mod.WorkshopId));
+                var failed = await DownloadWorkshopModsWithRetriesAsync(cfg, store, paths, runtime, auth, checking, "mods:startup-check", tracker, cancellationToken);
+
+                // A mod that is already on disk but could not be checked for updates (Steam down, item removed from
+                // the Workshop, ...) must not block the server: start with the installed version and warn. Only
+                // mods with no files at all still stop the start.
+                var (notInstalled, stale) = SplitStartupFailures(cfg, failed);
+                foreach (var mod in stale)
+                    tracker.MarkFailed(mod.WorkshopId, "Couldn't check for updates. The server uses the version already installed.");
+                if (notInstalled.Count > 0)
                 {
-                    throw new InvalidOperationException($"SteamCMD could not update {string.Join(", ", failed.Select(mod => mod.WorkshopId))}. Review Server Logs and try again.");
+                    throw new InvalidOperationException(
+                        $"These active Workshop mods aren't installed and couldn't be downloaded: {string.Join(", ", notInstalled.Select(mod => $"{mod.Name} ({mod.WorkshopId})"))}. " +
+                        "Turn them off on the Mods page or try again. Details are in Server Logs.");
                 }
-                runtime.Push("system", "Active Workshop mods are current and storage is optimized");
+                runtime.Push(stale.Count > 0 ? "stderr" : "system", stale.Count > 0
+                    ? $"Couldn't check updates for {string.Join(", ", stale.Select(mod => mod.WorkshopId))}. Starting with the installed version."
+                    : "Active Workshop mods are current and storage is optimized");
             }
             else
             {

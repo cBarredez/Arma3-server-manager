@@ -18,6 +18,11 @@ var storageRepair = WorkshopStorage.RepairDuplicates(config);
 await store.NormalizeWorkshopModPathsAsync(config);
 if (storageRepair.Converted > 0)
     Console.WriteLine($"Optimized {storageRepair.Converted} duplicated mod folders ({storageRepair.ReclaimedBytes} bytes reclaimed)");
+// Reconcile the mod table with disk once at boot: fixes broken "@id" links and restores the Workshop identity
+// of rows that the old path-prefix bug turned into anonymous "local" mods.
+var modSync = await store.SyncModsAsync(config);
+if (modSync.Added + modSync.Pruned + modSync.LinksFixed + modSync.Repaired > 0)
+    Console.WriteLine($"Mod sync: {modSync.Added} added, {modSync.Pruned} missing removed, {modSync.LinksFixed} links fixed, {modSync.Repaired} Workshop ids restored");
 
 builder.WebHost.UseKestrel(options =>
 {
@@ -36,6 +41,7 @@ builder.Services.AddSingleton(services => new LogStreamService(
     services.GetRequiredService<ServerLifecycleCoordinator>(),
     services.GetRequiredService<ILogger<LogStreamService>>()));
 builder.Services.AddSingleton<SteamCmdSession>();
+builder.Services.AddSingleton<ModJobRegistry>();
 builder.Services.AddSingleton<BattlEyeRconClient>();
 builder.Services.AddSingleton<PlayerActivityService>();
 builder.Services.AddHostedService(services => services.GetRequiredService<PlayerActivityService>());

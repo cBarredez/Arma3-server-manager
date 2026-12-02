@@ -23,7 +23,7 @@ public sealed record PersistedServerRuntime(
     int[] ConflictingPids);
 
 /// <summary>SQLite persistence gateway for manager settings, mods, lists, and authentication metadata.</summary>
-public sealed class SqliteStore(string dbPath)
+public sealed partial class SqliteStore(string dbPath)
 {
     public string DbPath => dbPath;
     readonly JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
@@ -960,56 +960,6 @@ public sealed class SqliteStore(string dbPath)
         return raw is null ? new(StringComparer.OrdinalIgnoreCase) : new(JsonSerializer.Deserialize<string[]>(raw, json) ?? [], StringComparer.OrdinalIgnoreCase);
     }
 
-    public async Task<List<Mod>> SyncAndGetModsAsync(string root)
-    {
-        var mods = (await GetModsAsync()).Where(mod => string.IsNullOrWhiteSpace(mod.Path) || Directory.Exists(mod.Path)).ToList();
-        foreach (var directory in Directory.Exists(root) ? Directory.EnumerateDirectories(root, "@*") : [])
-            if (mods.All(mod => Path.GetFullPath(mod.Path) != Path.GetFullPath(directory))) mods.Add(new(Guid.NewGuid().ToString("n"), Path.GetFileName(directory), directory, true, null));
-        await ReplaceModsAsync(mods);
-        return mods;
-    }
-    public async Task<List<string>> GetActiveModsAsync() => (await GetModsAsync()).Where(mod => mod.Active).Select(mod => mod.Path).ToList();
-    public async Task<List<Mod>> GetActiveWorkshopModsAsync() => (await GetModsAsync())
-        .Where(mod => mod.Active && !string.IsNullOrWhiteSpace(mod.WorkshopId))
-        .GroupBy(mod => mod.WorkshopId, StringComparer.Ordinal)
-        .Select(group => group.First())
-        .ToList();
-    public async Task<Mod?> SetModActiveAsync(string id, bool active)
-    {
-        var mods = await GetModsAsync(); var mod = mods.FirstOrDefault(item => item.Id == id); if (mod is null) return null;
-        mod = mod with { Active = active }; await ReplaceModsAsync(mods.Select(item => item.Id == id ? mod : item)); return mod;
-    }
-    public async Task UpsertModAsync(Mod mod)
-    {
-        var mods = await GetModsAsync(); mods.RemoveAll(item => item.WorkshopId == mod.WorkshopId || Path.GetFullPath(item.Path) == Path.GetFullPath(mod.Path)); mods.Add(mod); await ReplaceModsAsync(mods);
-    }
-    public async Task NormalizeWorkshopModPathsAsync(AppConfig config)
-    {
-        var mods = await GetModsAsync();
-        var workshopIds = mods.Where(mod => !string.IsNullOrWhiteSpace(mod.WorkshopId)).Select(mod => mod.WorkshopId!).ToHashSet(StringComparer.Ordinal);
-        var normalized = mods
-            .Where(mod => mod.WorkshopId is not null || !workshopIds.Contains(Path.GetFileName(mod.Path).TrimStart('@')))
-            .Select(mod => mod.WorkshopId is null || !WorkshopStorage.IsInstalled(config, mod.WorkshopId)
-                ? mod
-                : mod with { Path = Directory.Exists(WorkshopStorage.Reference(config, mod.WorkshopId))
-                    ? WorkshopStorage.Reference(config, mod.WorkshopId)
-                    : WorkshopStorage.Source(config, mod.WorkshopId) })
-            .GroupBy(mod => mod.WorkshopId ?? $"path:{Path.GetFullPath(mod.Path)}")
-            .Select(group => group.First())
-            .ToList();
-        await ReplaceModsAsync(normalized);
-    }
-    public async Task<Mod?> DeleteModAsync(string id)
-    {
-        var mods = await GetModsAsync(); var mod = mods.FirstOrDefault(item => item.Id == id); if (mod is null) return null; mods.RemoveAll(item => item.Id == id); await ReplaceModsAsync(mods); return mod;
-    }
-    public async Task<int> RemoveModsForDeletedPathAsync(string target)
-    {
-        var targetFull = Path.GetFullPath(target); var mods = await GetModsAsync();
-        var keep = mods.Where(mod => { var full = Path.GetFullPath(mod.Path); return !full.StartsWith(targetFull, StringComparison.OrdinalIgnoreCase) && !targetFull.StartsWith(full, StringComparison.OrdinalIgnoreCase); }).ToList();
-        await ReplaceModsAsync(keep); return mods.Count - keep.Count;
-    }
-
     public async Task<ModlistState> GetModlistsAsync()
     {
         await using var connection = Open(); var lists = new List<Modlist>(); var command = connection.CreateCommand(); command.CommandText = "select id,name,mods_json,created_at from modlists order by created_at desc";
@@ -1050,28 +1000,6 @@ public sealed class SqliteStore(string dbPath)
         if (request.Activate) await ActivateModlistAsync(list.Id);
         return list;
     }
-    public async Task<ModlistState> ActivateModlistAsync(string id)
-    {
-        var state = await GetModlistsAsync();
-        var active = state.Lists.FirstOrDefault(list => list.Id == id);
-        if (active is null) return state;
-        await SetRawStateAsync("active-modlist", id);
-        var mods = await GetModsAsync();
-        var ids = active.Mods.Select(mod => mod.WorkshopId).ToHashSet();
-        await ReplaceModsAsync(mods.Select(mod => mod.WorkshopId is null ? mod : mod with { Active = ids.Contains(mod.WorkshopId) }));
-        return await GetModlistsAsync();
-    }
-    public async Task<ModlistState> DeactivateModlistAsync(string id)
-    {
-        var state = await GetModlistsAsync();
-        var active = state.Lists.FirstOrDefault(list => list.Id == id);
-        if (active is null || state.ActiveModlistId != id) return state;
-        var ids = active.Mods.Select(mod => mod.WorkshopId).ToHashSet();
-        var mods = await GetModsAsync();
-        await ReplaceModsAsync(mods.Select(mod => mod.WorkshopId is not null && ids.Contains(mod.WorkshopId) ? mod with { Active = false } : mod));
-        await DeleteRawStateAsync("active-modlist");
-        return await GetModlistsAsync();
-    }
     public async Task DeleteModlistAsync(string id)
     {
         await using var connection = Open();
@@ -1080,27 +1008,6 @@ public sealed class SqliteStore(string dbPath)
         command.Parameters.AddWithValue("$id", id);
         await command.ExecuteNonQueryAsync();
         if (await GetRawStateAsync("active-modlist") == id) await DeleteRawStateAsync("active-modlist");
-    }
-    public async Task<List<Mod>> DeleteModsForModlistAsync(string id)
-    {
-        var list = (await GetModlistsAsync()).Lists.FirstOrDefault(item => item.Id == id);
-        if (list is null) return [];
-        var ids = list.Mods.Select(mod => mod.WorkshopId).ToHashSet();
-        var mods = await GetModsAsync();
-        var deleting = mods.Where(mod => mod.WorkshopId is not null && ids.Contains(mod.WorkshopId)).ToList();
-        await ReplaceModsAsync(mods.Except(deleting));
-        return deleting;
-    }
-    async Task<List<Mod>> GetModsAsync()
-    {
-        await using var connection = Open(); var command = connection.CreateCommand(); command.CommandText = "select id,name,path,active,workshop_id from mods"; var result = new List<Mod>(); await using var reader = await command.ExecuteReaderAsync();
-        while (await reader.ReadAsync()) result.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3) == 1, reader.IsDBNull(4) ? null : reader.GetString(4))); return result;
-    }
-    async Task ReplaceModsAsync(IEnumerable<Mod> mods)
-    {
-        await using var connection = Open(); await using var transaction = await connection.BeginTransactionAsync(); var delete = connection.CreateCommand(); delete.CommandText = "delete from mods"; await delete.ExecuteNonQueryAsync();
-        foreach (var mod in mods) { var command = connection.CreateCommand(); command.CommandText = "insert into mods(id,name,path,active,workshop_id) values($id,$name,$path,$active,$wid)"; command.Parameters.AddWithValue("$id", mod.Id); command.Parameters.AddWithValue("$name", mod.Name); command.Parameters.AddWithValue("$path", mod.Path); command.Parameters.AddWithValue("$active", mod.Active ? 1 : 0); command.Parameters.AddWithValue("$wid", (object?)mod.WorkshopId ?? DBNull.Value); await command.ExecuteNonQueryAsync(); }
-        await transaction.CommitAsync();
     }
     Task<string?> GetRawSettingAsync(string key) => GetRawAsync("settings", key);
     Task SetRawSettingAsync(string key, string value) => SetRawAsync("settings", key, value);

@@ -445,7 +445,8 @@ public sealed class RuntimeState(LogHub logHub)
     public async Task<int> RunTaskAsync(string file, IEnumerable<string> arguments, string kind, Func<int, Task>? onExit = null)
         => (await RunTaskCaptureAsync(file, arguments, kind, onExit)).ExitCode;
 
-    public async Task<TaskRunResult> RunTaskCaptureAsync(string file, IEnumerable<string> arguments, string kind, Func<int, Task>? onExit = null)
+    // onStart runs once the task leaves the queue and its process has started (SteamCMD tasks are serialized).
+    public async Task<TaskRunResult> RunTaskCaptureAsync(string file, IEnumerable<string> arguments, string kind, Func<int, Task>? onExit = null, Action? onStart = null)
     {
         var captured = arguments.ToArray();
         var output = new ConcurrentQueue<string>();
@@ -453,6 +454,7 @@ public sealed class RuntimeState(LogHub logHub)
         try
         {
             using var task = StartProcess(file, captured, Directory.GetCurrentDirectory(), output.Enqueue, "steamcmd");
+            onStart?.Invoke();
             Push("system", $"Task {kind} started PID {task.Id}", "steamcmd");
             Push("system", $"Command: {CommandLog.Format(file, RedactSteamArgs(captured))}", "steamcmd");
             await task.WaitForExitAsync();
