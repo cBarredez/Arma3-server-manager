@@ -190,28 +190,35 @@ document.addEventListener('DOMContentLoaded', async () => {
     a.href = apiUrl('/auth/steam');
   });
 
-  // Show Steam auth errors from URL params
-  const urlParams    = new URLSearchParams(window.location.search);
-  const steamError   = urlParams.get('steam_error');
-  if (steamError) {
-    const msgs = {
-      cancelled   : 'Steam login was cancelled.',
-      invalid     : 'Steam could not verify your identity. Try again.',
-      unauthorized: 'Your Steam account is not authorised to access this panel.',
-      no_id       : 'Could not read Steam ID. Try again.',
-      server_error: 'Server error during Steam login.',
-    };
-    const el = document.getElementById('login-error');
-    el.textContent = msgs[steamError] || 'Steam login failed.';
-    el.classList.remove('d-none');
-    // Clean URL
-    history.replaceState({}, '', '/');
-  }
+  // Steam results come back as URL params: steam_error (signing in), steam_link_error / steam_linked (linking
+  // Steam to a session that is already signed in with the password).
+  const urlParams = new URLSearchParams(window.location.search);
+  const steamMessages = {
+    cancelled   : 'Steam sign-in was cancelled.',
+    invalid     : 'Steam couldn\'t confirm your identity. Try again.',
+    unauthorized: 'This Steam account isn\'t allowed to manage this panel.',
+    no_id       : 'Steam didn\'t return a valid Steam ID. Try again.',
+    expired     : 'The Steam sign-in expired or was already used. Start it again.',
+    disabled    : 'Signing in with Steam is turned off on this server. Use your username and password.',
+    server_error: 'Couldn\'t reach Steam to confirm the sign-in. Try again in a moment.',
+  };
+  const steamError = urlParams.get('steam_error');
+  const steamLinkError = urlParams.get('steam_link_error');
+  const steamLinked = urlParams.has('steam_linked');
+  if (steamError || steamLinkError || steamLinked) history.replaceState({}, '', '/' + location.hash);
 
   const { authenticated } = await GET('/api/auth/check').catch(() => ({ authenticated: false }));
   if (authenticated) {
     showApp();
+    if (steamLinked) toast('Steam account linked to this session');
+    const problem = steamLinkError || steamError;
+    if (problem) toast(`Steam link failed. ${steamMessages[problem] || ''}`.trim(), 'error');
   } else {
+    if (steamError || steamLinkError) {
+      const el = document.getElementById('login-error');
+      el.textContent = steamMessages[steamError || steamLinkError] || 'Steam sign-in failed.';
+      el.classList.remove('d-none');
+    }
     document.getElementById('login-screen').classList.remove('d-none');
   }
 
@@ -1549,7 +1556,11 @@ async function loadSettings() {
       GET('/api/settings/account'),
       GET('/api/auth/check'),
     ]);
-    setText('settings-steam-status', auth.steamId ? `Linked Steam ID: ${auth.steamId}` : 'No Steam session linked to this browser session.');
+    const linked = auth.steamId ? `Linked Steam ID: ${auth.steamId}.` : 'No Steam account linked to this session.';
+    const signIn = auth.steamSignIn
+      ? 'Owner accounts can also sign in with Steam.'
+      : 'Signing in with Steam is off (needs steam.owner_ids and web.base_url in the config).';
+    setText('settings-steam-status', `${linked} ${signIn}`);
     const username = document.getElementById('settings-username');
     if (username) username.value = account.username || '';
   } catch (e) { toast(e.message, 'error'); }

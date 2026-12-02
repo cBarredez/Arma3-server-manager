@@ -51,49 +51,68 @@ public static class ApiEndpoints
         {
             authenticated = IsAuthed(http, cfg),
             method = http.Session.GetString("authMethod"),
-            steamId = http.Session.GetString("steamId")
+            steamId = http.Session.GetString("steamId"),
+            steamSignIn = SteamOpenId.SignInEnabled(cfg.SteamOwnerIds, cfg.BaseUrl)
         }));
-        
-        app.MapGet("/auth/steam", (HttpContext http) =>
+
+        // Steam has two uses: signing in as a configured owner account, and attaching a Steam identity (for the
+        // audit trail of kicks/bans) to a session that already signed in with the panel password. Signing in needs
+        // steam.owner_ids AND web.base_url; without them it is off, never open to every Steam account.
+        app.MapGet("/auth/steam", (HttpContext http, ILoggerFactory loggers) =>
         {
-            var baseUrl = BaseUrl(http, cfg);
-            var query = new Dictionary<string, string?>
+            var signedIn = IsAuthed(http, cfg);
+            var trustedBase = SteamOpenId.TrustedBaseUrl(cfg.BaseUrl);
+            if (!signedIn && !SteamOpenId.SignInEnabled(cfg.SteamOwnerIds, cfg.BaseUrl))
             {
-                ["openid.ns"] = "http://specs.openid.net/auth/2.0",
-                ["openid.mode"] = "checkid_setup",
-                ["openid.return_to"] = $"{baseUrl}/auth/steam/return",
-                ["openid.realm"] = baseUrl,
-                ["openid.identity"] = "http://specs.openid.net/auth/2.0/identifier_select",
-                ["openid.claimed_id"] = "http://specs.openid.net/auth/2.0/identifier_select"
-            };
-            return Results.Redirect("https://steamcommunity.com/openid/login?" + QueryString.Create(query));
+                loggers.CreateLogger("SteamSignIn").LogWarning(
+                    "Steam sign-in refused: it needs steam.owner_ids (allowed SteamID64s) and web.base_url (the panel's public URL)");
+                return Results.Redirect("/?steam_error=disabled");
+            }
+            // Ties the return to a flow started in this browser, and expires it.
+            http.Session.SetString(SteamFlowKey, DateTimeOffset.UtcNow.ToString("O"));
+            return Results.Redirect(SteamOpenId.LoginUrl(trustedBase ?? BaseUrl(http, cfg)));
         });
-        
-        app.MapGet("/auth/steam/return", async (HttpContext http) =>
+
+        app.MapGet("/auth/steam/return", async (HttpContext http, SteamNonceCache nonces, ILoggerFactory loggers) =>
         {
-            var form = http.Request.Query.ToDictionary(k => k.Key, v => v.Value.ToString());
-            if (!form.TryGetValue("openid.mode", out var mode) || mode != "id_res")
-                return Results.Redirect("/?steam_error=cancelled");
-        
-            form["openid.mode"] = "check_authentication";
-            using var client = new HttpClient();
-            using var content = new FormUrlEncodedContent(form);
-            var text = await (await client.PostAsync("https://steamcommunity.com/openid/login", content)).Content.ReadAsStringAsync();
-            if (!text.Contains("is_valid:true", StringComparison.OrdinalIgnoreCase))
-                return Results.Redirect("/?steam_error=invalid");
-        
-            var claimed = http.Request.Query["openid.claimed_id"].ToString();
-            var match = Regex.Match(claimed, @"/id/(\d+)$");
-            if (!match.Success) return Results.Redirect("/?steam_error=no_id");
-            var steamId = match.Groups[1].Value;
-            if (cfg.SteamOwnerIds.Count > 0 && !cfg.SteamOwnerIds.Contains(steamId))
-                return Results.Redirect("/?steam_error=unauthorized");
-        
-            http.Session.SetString("authenticated", "true");
-            http.Session.SetString("authProof", SessionProof.Create(cfg.SessionSecret));
-            http.Session.SetString("authMethod", "steam");
-            http.Session.SetString("steamId", steamId);
-            return Results.Redirect("/");
+            var now = DateTimeOffset.UtcNow;
+            var flowStarted = http.Session.GetString(SteamFlowKey);
+            http.Session.Remove(SteamFlowKey);
+            var signedIn = IsAuthed(http, cfg);
+            var failure = signedIn ? "/?steam_link_error=" : "/?steam_error=";
+
+            if (!signedIn && !SteamOpenId.SignInEnabled(cfg.SteamOwnerIds, cfg.BaseUrl))
+                return Results.Redirect("/?steam_error=disabled");
+            if (!DateTimeOffset.TryParse(flowStarted, null, System.Globalization.DateTimeStyles.RoundtripKind, out var started)
+                || now - started > SteamOpenId.MaxFlowAge || started > now.AddMinutes(1))
+                return Results.Redirect(failure + "expired");
+
+            var query = http.Request.Query.ToDictionary(pair => pair.Key, pair => pair.Value.ToString(), StringComparer.Ordinal);
+            // A sign-in must be addressed to the configured URL. Linking an already signed-in session may use the
+            // address the browser is on, since it grants nothing new.
+            var expectedReturn = SteamOpenId.ReturnUrl(SteamOpenId.TrustedBaseUrl(cfg.BaseUrl) ?? BaseUrl(http, cfg));
+            var (assertion, error) = SteamOpenId.ValidateResponse(query, expectedReturn, now);
+            if (assertion is null) return Results.Redirect(failure + error);
+            if (!nonces.TryUse(assertion.ResponseNonce, now)) return Results.Redirect(failure + "expired");
+
+            bool verified;
+            try { verified = await SteamOpenId.VerifyWithSteamAsync(query, http.RequestAborted); }
+            catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+            {
+                loggers.CreateLogger("SteamSignIn").LogWarning(exception, "Steam OpenID verification failed");
+                return Results.Redirect(failure + "server_error");
+            }
+            if (!verified) return Results.Redirect(failure + "invalid");
+
+            if (!signedIn)
+            {
+                if (!cfg.SteamOwnerIds.Contains(assertion.SteamId)) return Results.Redirect("/?steam_error=unauthorized");
+                http.Session.SetString("authenticated", "true");
+                http.Session.SetString("authProof", SessionProof.Create(cfg.SessionSecret));
+                http.Session.SetString("authMethod", "steam");
+            }
+            http.Session.SetString("steamId", assertion.SteamId);
+            return Results.Redirect(signedIn ? "/?steam_linked=1#settings" : "/");
         });
         
         var api = app.MapGroup("/api").AddEndpointFilter(AuthFilter);
@@ -732,6 +751,8 @@ public static class ApiEndpoints
             var isDir = Directory.Exists(p);
             return new FileItem(Path.GetFileName(p), PathGuard.Relative(arma3Dir, p), isDir, isDir ? 0 : info.Length, info.LastWriteTimeUtc);
         }).Where(i => !ProtectedFiles.IsProtected(i.Path)).OrderByDescending(i => i.IsDir).ThenBy(i => i.Name).ToArray();
+
+    const string SteamFlowKey = "steamFlowStartedAt";
 
     static bool IsAuthed(HttpContext http, AppConfig cfg) =>
         http.Session.GetString("authenticated") == "true" &&

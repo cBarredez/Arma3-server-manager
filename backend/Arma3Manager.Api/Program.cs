@@ -4,6 +4,7 @@ using Arma3Manager.Api.Domain;
 using Arma3Manager.Api.Endpoints;
 using Arma3Manager.Api.Infrastructure;
 using Arma3Manager.Api.Infrastructure.Persistence;
+using Arma3Manager.Api.Security;
 using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -54,17 +55,16 @@ builder.Services.AddSession(options =>
 {
     options.Cookie.Name = "a3mgr.sid";
     options.Cookie.HttpOnly = true;
-    options.Cookie.SameSite = SameSiteMode.Strict;
+    // Lax (not Strict): the return from Steam sign-in is a top-level navigation coming from steamcommunity.com, and
+    // Strict withheld the session there, so "Link Steam" silently created a brand-new session. Lax still keeps the
+    // cookie off cross-site POST/PUT/DELETE requests, which is what protects the API from CSRF.
+    options.Cookie.SameSite = SameSiteMode.Lax;
     options.IdleTimeout = TimeSpan.FromHours(24);
 });
 builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = long.MaxValue);
-builder.Services.AddCors(options => options.AddPolicy("frontend", policy =>
-{
-    if (string.IsNullOrWhiteSpace(config.FrontendOrigin))
-        policy.AllowAnyHeader().AllowAnyMethod().SetIsOriginAllowed(_ => true).AllowCredentials();
-    else
-        policy.WithOrigins(config.FrontendOrigin).AllowAnyHeader().AllowAnyMethod().AllowCredentials();
-}));
+builder.Services.AddSingleton<SteamNonceCache>();
+var allowedOrigins = config.AllowedFrontendOrigins();
+builder.Services.AddCors(options => options.AddPolicy("frontend", policy => CorsSetup.Apply(policy, allowedOrigins)));
 
 var app = builder.Build();
 await app.Services.GetRequiredService<ServerLifecycleCoordinator>().InitializeAsync();

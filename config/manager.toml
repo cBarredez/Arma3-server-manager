@@ -8,7 +8,10 @@ public_port = 38080
 # Listen on every host interface so the panel is reachable over the network.
 bind_ip = "0.0.0.0"
 username = "admin"
+# Public URL of this panel, e.g. "https://panel.example.com". Required to sign in with Steam.
 base_url = ""
+# Other sites allowed to call the API with the admin's cookies (comma-separated origins, no wildcards).
+# Leave empty with the bundled web frontend: it serves the panel and /api from the same origin.
 frontend_origin = ""
 public_join_host = ""
 
@@ -27,6 +30,8 @@ network_mode = "bridge"
 
 [steam]
 user = "anonymous"
+# SteamID64s allowed to sign in with Steam (needs web.base_url too). Empty = Steam sign-in is off;
+# a Steam account can still be linked to a session that signed in with the password.
 owner_ids = []
 creator_dlc_app_ids = []
 

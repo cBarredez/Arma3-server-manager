@@ -4,7 +4,9 @@ port = 8081
 public_port = 8080
 bind_ip = "127.0.0.1"
 username = "admin"
+# Public URL of this panel. Required to sign in with Steam.
 base_url = ""
+# Other sites allowed to call the API with cookies (comma-separated origins). Empty = same origin only.
 frontend_origin = ""
 public_join_host = ""
 
@@ -22,6 +24,7 @@ network_mode = "host"
 
 [steam]
 user = "anonymous"
+# SteamID64s allowed to sign in with Steam (needs web.base_url too). Empty = Steam sign-in is off.
 owner_ids = []
 creator_dlc_app_ids = []
 

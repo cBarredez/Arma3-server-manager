@@ -111,7 +111,34 @@ public sealed record AppConfig(
             throw new InvalidDataException("web.password must be defined in manager.secrets.toml");
         if (SessionSecret.Length < 32)
             throw new InvalidDataException("web.session_secret must contain at least 32 characters");
+        ParseOrigins(FrontendOrigin);
         return this;
+    }
+
+    /// <summary>
+    /// Origins allowed to call the API from another site with the admin's cookies (web.frontend_origin). Empty means
+    /// same-origin only, which is what the bundled web frontend needs.
+    /// </summary>
+    public IReadOnlyList<string> AllowedFrontendOrigins() => ParseOrigins(FrontendOrigin);
+
+    /// <summary>
+    /// Parses a comma-separated list of origins such as "https://panel.example.com, http://localhost:4321".
+    /// Wildcards, paths and queries are rejected: credentials must never be shared with an open-ended set of sites.
+    /// </summary>
+    public static IReadOnlyList<string> ParseOrigins(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return [];
+        var origins = new List<string>();
+        foreach (var raw in value.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+                || uri.AbsolutePath != "/" || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment)
+                || !string.IsNullOrEmpty(uri.UserInfo) || raw.Contains('*'))
+                throw new InvalidDataException($"web.frontend_origin entry '{raw}' must be an origin like https://panel.example.com (no wildcard, path or query)");
+            origins.Add(uri.GetLeftPart(UriPartial.Authority));
+        }
+        return origins.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     static string ResolvePath(string root, string path) => Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(root, path));
