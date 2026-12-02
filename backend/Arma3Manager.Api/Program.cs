@@ -63,6 +63,7 @@ builder.Services.AddSession(options =>
 });
 builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = long.MaxValue);
 builder.Services.AddSingleton<SteamNonceCache>();
+builder.Services.AddSingleton(new LoginThrottle());
 var allowedOrigins = config.AllowedFrontendOrigins();
 builder.Services.AddCors(options => options.AddPolicy("frontend", policy => CorsSetup.Apply(policy, allowedOrigins)));
 

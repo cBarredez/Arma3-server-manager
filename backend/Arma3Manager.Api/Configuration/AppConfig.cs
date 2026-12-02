@@ -31,7 +31,8 @@ public sealed record AppConfig(
     string TimeZone,
     bool MockServer,
     bool MockSteamCmd,
-    int HistoryRetentionDays)
+    int HistoryRetentionDays,
+    string[] TrustedProxies)
 {
     /// <summary>Loads public configuration and overlays an optional private secrets file.</summary>
     public static AppConfig Load(string contentRoot)
@@ -82,7 +83,8 @@ public sealed record AppConfig(
             Text(values, "runtime.timezone", "UTC"),
             Bool(values, "runtime.mock_server", false),
             Bool(values, "runtime.mock_steamcmd", false),
-            Int(values, "history.retention_days", 90));
+            Int(values, "history.retention_days", 90),
+            Array(values, "web.trusted_proxies"));
 
         return config.Validate();
     }
@@ -112,8 +114,16 @@ public sealed record AppConfig(
         if (SessionSecret.Length < 32)
             throw new InvalidDataException("web.session_secret must contain at least 32 characters");
         ParseOrigins(FrontendOrigin);
+        TrustedProxyNetworks();
         return this;
     }
+
+    /// <summary>
+    /// Proxies whose X-Forwarded-For is believed when working out a client's address (for the sign-in limit):
+    /// loopback and container networks by default, plus web.trusted_proxies (addresses or CIDR ranges).
+    /// </summary>
+    public IReadOnlyList<System.Net.IPNetwork> TrustedProxyNetworks() =>
+        [.. Security.ClientAddress.DefaultTrustedProxies, .. Security.ClientAddress.ParseNetworks(TrustedProxies)];
 
     /// <summary>
     /// Origins allowed to call the API from another site with the admin's cookies (web.frontend_origin). Empty means

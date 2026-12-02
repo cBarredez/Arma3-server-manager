@@ -28,16 +28,42 @@ public static class ApiEndpoints
             buildDate = Environment.GetEnvironmentVariable("BUILD_DATE") ?? "unknown",
         }));
         
-        app.MapPost("/api/auth/login", async (HttpContext http, LoginRequest req) =>
+        var trustedProxies = cfg.TrustedProxyNetworks();
+        app.MapPost("/api/auth/login", async (HttpContext http, LoginRequest req, LoginThrottle throttle, ILoggerFactory loggers) =>
         {
+            var client = ClientAddress.Resolve(http, trustedProxies);
             var auth = await store.GetPanelAuthAsync(cfg);
-            if (req.Username == auth.Username && PasswordHasher.Verify(req.Password, auth.PasswordSalt, auth.PasswordHash))
+            var namesPanelAccount = string.Equals(req.Username, auth.Username, StringComparison.Ordinal);
+
+            // Blocked attempts are answered before the password is checked: no guessing during a lockout.
+            if (throttle.RetryAfter(client, namesPanelAccount) is { } wait)
             {
+                var seconds = (int)Math.Ceiling(wait.TotalSeconds);
+                http.Response.Headers.RetryAfter = seconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return Results.Json(new
+                {
+                    error = $"Too many failed sign-in attempts. Try again in {RetryText(wait)}.",
+                    code = "too_many_attempts",
+                    retryAfterSeconds = seconds
+                }, statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
+            if (namesPanelAccount && !string.IsNullOrEmpty(req.Password) && PasswordHasher.Verify(req.Password, auth.PasswordSalt, auth.PasswordHash))
+            {
+                throttle.RecordSuccess(client);
                 http.Session.SetString("authenticated", "true");
                 http.Session.SetString("authProof", SessionProof.Create(cfg.SessionSecret));
                 http.Session.SetString("authMethod", "password");
                 return Results.Json(new { ok = true });
             }
+
+            var lockedNow = throttle.RecordFailure(client, namesPanelAccount);
+            // The typed username is never logged: people sometimes type their password into that field.
+            loggers.CreateLogger("PanelSignIn").LogWarning(
+                "Failed panel sign-in from {Client} ({Target}){Lockout}",
+                client,
+                namesPanelAccount ? "panel account" : "unknown username",
+                lockedNow ? "; too many failures, further attempts are blocked for 15 minutes" : "");
             return Results.Json(new { error = "Invalid credentials" }, statusCode: 401);
         });
         
@@ -753,6 +779,12 @@ public static class ApiEndpoints
         }).Where(i => !ProtectedFiles.IsProtected(i.Path)).OrderByDescending(i => i.IsDir).ThenBy(i => i.Name).ToArray();
 
     const string SteamFlowKey = "steamFlowStartedAt";
+
+    static string RetryText(TimeSpan wait)
+    {
+        var minutes = (int)Math.Ceiling(wait.TotalMinutes);
+        return minutes <= 1 ? "1 minute" : $"{minutes} minutes";
+    }
 
     static bool IsAuthed(HttpContext http, AppConfig cfg) =>
         http.Session.GetString("authenticated") == "true" &&
