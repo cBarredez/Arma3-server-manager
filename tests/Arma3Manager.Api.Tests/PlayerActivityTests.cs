@@ -444,6 +444,6 @@ public sealed class PlayerActivityTests
             Directory.CreateDirectory(Path);
         }
         public string Path { get; }
-        public void Dispose() => Directory.Delete(Path, true);
+        public void Dispose() { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); Directory.Delete(Path, true); }
     }
 }
