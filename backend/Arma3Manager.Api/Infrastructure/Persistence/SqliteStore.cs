@@ -112,6 +112,7 @@ public sealed partial class SqliteStore(string dbPath)
         await ApplyNaturalPlayerIdentityMigrationAsync(connection);
         await ApplyMetricsCorrelationMigrationAsync(connection);
         await ApplyModlistNameUniquenessMigrationAsync(connection);
+        await ApplyServerFpsMigrationAsync(connection);
     }
 
     public async Task<PersistedServerRuntime> GetServerRuntimeAsync()
@@ -341,6 +342,25 @@ public sealed partial class SqliteStore(string dbPath)
         await transaction.CommitAsync();
     }
 
+    // Server FPS comes from the game's #monitords reports (ServerPerformanceMonitor); null when none arrived.
+    static async Task ApplyServerFpsMigrationAsync(SqliteConnection connection)
+    {
+        var applied = connection.CreateCommand();
+        applied.CommandText = "select 1 from schema_migrations where version=7 limit 1";
+        if (await applied.ExecuteScalarAsync() is not null) return;
+
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync();
+        var migrate = connection.CreateCommand();
+        migrate.Transaction = transaction;
+        migrate.CommandText = """
+        alter table metrics_samples add column server_fps real null;
+        insert into schema_migrations(version,applied_at) values(7,$now);
+        """;
+        migrate.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+        await migrate.ExecuteNonQueryAsync();
+        await transaction.CommitAsync();
+    }
+
     // A missing double-submit guard on "Save Modlist" (fixed alongside this migration) let a single save
     // action insert two identical rows. This collapses any existing duplicate names down to one row —
     // preferring the currently active one if a duplicate group has it, else the newest — then adds a
@@ -403,8 +423,8 @@ public sealed partial class SqliteStore(string dbPath)
         command.CommandText = """
         insert into metrics_samples(
             run_id,sampled_at,cpu_percent,cores_capacity,memory_used_bytes,memory_percent,
-            cpu_usage_percent,active_players,active_headless_clients)
-        values($runId,$sampledAt,$cpu,$cores,$memBytes,$memPercent,$cpuUsage,$players,$headless)
+            cpu_usage_percent,active_players,active_headless_clients,server_fps)
+        values($runId,$sampledAt,$cpu,$cores,$memBytes,$memPercent,$cpuUsage,$players,$headless,$fps)
         """;
         command.Parameters.AddWithValue("$runId", sample.RunId);
         command.Parameters.AddWithValue("$sampledAt", sample.SampledAt.ToString("O"));
@@ -415,6 +435,7 @@ public sealed partial class SqliteStore(string dbPath)
         command.Parameters.AddWithValue("$cpuUsage", (object?)sample.CpuUsagePercent ?? DBNull.Value);
         command.Parameters.AddWithValue("$players", (object?)sample.ActivePlayers ?? DBNull.Value);
         command.Parameters.AddWithValue("$headless", (object?)sample.ActiveHeadlessClients ?? DBNull.Value);
+        command.Parameters.AddWithValue("$fps", (object?)sample.ServerFps ?? DBNull.Value);
         await command.ExecuteNonQueryAsync();
     }
 
@@ -427,7 +448,7 @@ public sealed partial class SqliteStore(string dbPath)
           case when s.ended_at is null and s.end_reason='running' then null else coalesce(s.ended_at,max(m.sampled_at)) end,
           count(*),avg(m.cpu_percent),max(m.cpu_percent),max(m.cores_capacity),avg(m.memory_percent),max(m.memory_percent),
           avg(m.cpu_usage_percent),max(m.cpu_usage_percent),avg(m.cpu_usage_percent / 100.0),max(m.cpu_usage_percent / 100.0),
-          max(m.active_players),max(m.active_headless_clients)
+          max(m.active_players),max(m.active_headless_clients),avg(m.server_fps),min(m.server_fps)
         from metrics_samples m left join server_sessions s on s.run_id=m.run_id
         group by m.run_id
         order by coalesce(s.started_at,min(m.sampled_at)) desc
@@ -453,7 +474,9 @@ public sealed partial class SqliteStore(string dbPath)
                 reader.IsDBNull(11) ? null : reader.GetDouble(11),
                 reader.IsDBNull(12) ? null : reader.GetDouble(12),
                 reader.IsDBNull(13) ? null : reader.GetInt32(13),
-                reader.IsDBNull(14) ? null : reader.GetInt32(14)));
+                reader.IsDBNull(14) ? null : reader.GetInt32(14),
+                reader.IsDBNull(15) ? null : reader.GetDouble(15),
+                reader.IsDBNull(16) ? null : reader.GetDouble(16)));
         }
         return results;
     }
@@ -464,7 +487,7 @@ public sealed partial class SqliteStore(string dbPath)
         var command = connection.CreateCommand();
         command.CommandText = """
         select run_id,sampled_at,cpu_percent,cores_capacity,memory_used_bytes,memory_percent,
-               cpu_usage_percent,active_players,active_headless_clients
+               cpu_usage_percent,active_players,active_headless_clients,server_fps
         from metrics_samples where run_id=$runId order by sampled_at
         """;
         command.Parameters.AddWithValue("$runId", runId);
@@ -478,7 +501,8 @@ public sealed partial class SqliteStore(string dbPath)
                 reader.GetDouble(3), reader.GetInt64(4), reader.GetDouble(5),
                 reader.IsDBNull(6) ? null : reader.GetDouble(6),
                 reader.IsDBNull(7) ? null : reader.GetInt32(7),
-                reader.IsDBNull(8) ? null : reader.GetInt32(8)));
+                reader.IsDBNull(8) ? null : reader.GetInt32(8),
+                reader.IsDBNull(9) ? null : reader.GetDouble(9)));
         }
         return results;
     }
@@ -491,6 +515,7 @@ public sealed partial class SqliteStore(string dbPath)
         var legacyCpu = samples.Where(sample => sample.CpuPercent.HasValue).Select(sample => sample.CpuPercent!.Value).ToArray();
         var usageCpu = samples.Where(sample => sample.CpuUsagePercent.HasValue).Select(sample => sample.CpuUsagePercent!.Value).ToArray();
         var memory = samples.Select(sample => sample.MemoryPercent).ToArray();
+        var fps = samples.Where(sample => sample.ServerFps.HasValue).Select(sample => sample.ServerFps!.Value).ToArray();
         var capacity = samples.Count == 0 ? 0 : samples.Max(sample => sample.CoresCapacity);
         var summary = new MetricsSessionSummary(
             session.RunId, session.StartedAt, session.EndedAt, samples.Count,
@@ -504,7 +529,9 @@ public sealed partial class SqliteStore(string dbPath)
             usageCpu.Length == 0 ? null : usageCpu.Average() / 100d,
             usageCpu.Length == 0 ? null : usageCpu.Max() / 100d,
             samples.Where(sample => sample.ActivePlayers.HasValue).Select(sample => sample.ActivePlayers).Max(),
-            samples.Where(sample => sample.ActiveHeadlessClients.HasValue).Select(sample => sample.ActiveHeadlessClients).Max());
+            samples.Where(sample => sample.ActiveHeadlessClients.HasValue).Select(sample => sample.ActiveHeadlessClients).Max(),
+            fps.Length == 0 ? null : fps.Average(),
+            fps.Length == 0 ? null : fps.Min());
         return new(summary, samples);
     }
 

@@ -25,6 +25,8 @@ public static class CommandBuilder
         if (modList.Length > 0) yield return $"-mod={string.Join(';', modList)}";
         if (!string.IsNullOrWhiteSpace(settings.ServerMods)) yield return $"-serverMod={settings.ServerMods}";
         if (settings.DisableBattleEye) yield return "-noBattlEye";
+        if (!string.IsNullOrWhiteSpace(settings.CpuAffinity)) yield return $"-cpuAffinity={settings.CpuAffinity}";
+        if (!string.IsNullOrWhiteSpace(settings.CpuMainThreadAffinity)) yield return $"-cpuMainThreadAffinity={settings.CpuMainThreadAffinity}";
         foreach (var argument in SplitArgs(settings.ExtraParams)) yield return argument;
     }
 
@@ -147,6 +149,8 @@ public static class PresetParser
 
 public static class ServerCfgWriter
 {
+    public const string IdleFpsLimitKey = "idleFPSLimit";
+
     public static async Task ApplyAsync(StartupSettings settings)
     {
         if (string.IsNullOrWhiteSpace(settings.ServerCfg) || !File.Exists(settings.ServerCfg)) return;
@@ -154,6 +158,9 @@ public static class ServerCfgWriter
         if (settings.MaxPlayers is not null) text = Regex.Replace(text, @"maxPlayers\s*=\s*\d+\s*;", $"maxPlayers = {settings.MaxPlayers};");
         if (settings.ServerPassword is not null) text = Regex.Replace(text, @"password\s*=\s*""[^""]*""\s*;", $"password = \"{settings.ServerPassword}\";");
         text = EnsureIntegerValue(text, "BattlEye", settings.DisableBattleEye ? 0 : 1);
+        // Empty leaves server.cfg alone, so a value typed in the Config Editor survives a start. Clearing the field
+        // on purpose goes through RemoveIntegerAsync from PUT /startup.
+        if (settings.IdleFpsLimit is { } idle) text = EnsureIntegerValue(text, IdleFpsLimitKey, idle);
         if (settings.HeadlessClients > 0)
         {
             text = EnsureArrayValue(text, "headlessClients", "127.0.0.1");
@@ -161,6 +168,25 @@ public static class ServerCfgWriter
         }
         await File.WriteAllTextAsync(settings.ServerCfg, text);
     }
+
+    /// <summary>Reads a top-level "name = 123;" entry, or null when the file or entry is missing.</summary>
+    public static async Task<int?> ReadIntegerAsync(string path, string setting)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        var match = Regex.Match(await File.ReadAllTextAsync(path), $@"(?im)^\s*{Regex.Escape(setting)}\s*=\s*(?<value>\d+)\s*;");
+        return match.Success && int.TryParse(match.Groups["value"].Value, out var value) ? value : null;
+    }
+
+    public static async Task RemoveIntegerAsync(string path, string setting)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
+        var text = await File.ReadAllTextAsync(path);
+        var updated = RemoveIntegerValue(text, setting);
+        if (updated != text) await File.WriteAllTextAsync(path, updated);
+    }
+
+    static string RemoveIntegerValue(string text, string setting) =>
+        Regex.Replace(text, $@"(?im)^[ \t]*{Regex.Escape(setting)}[ \t]*=[ \t]*\d+[ \t]*;[ \t]*(?://[^\r\n]*)?(?:\r?\n)?", "");
 
     static string EnsureIntegerValue(string text, string setting, int value)
     {

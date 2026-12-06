@@ -43,7 +43,8 @@ public sealed record MetricsSample(
     double MemoryPercent,
     double? CpuUsagePercent = null,
     int? ActivePlayers = null,
-    int? ActiveHeadlessClients = null)
+    int? ActiveHeadlessClients = null,
+    double? ServerFps = null)
 {
     public double? CpuCoresUsed => CpuUsagePercent / 100d;
 }
@@ -63,7 +64,9 @@ public sealed record MetricsSessionSummary(
     double? AvgCpuCoresUsed = null,
     double? PeakCpuCoresUsed = null,
     int? PeakActivePlayers = null,
-    int? PeakActiveHeadlessClients = null);
+    int? PeakActiveHeadlessClients = null,
+    double? AvgServerFps = null,
+    double? MinServerFps = null);
 
 public sealed record MetricsSessionDetail(MetricsSessionSummary Session, IReadOnlyList<MetricsSample> Samples);
 public sealed record ServerLifecycleStatus(

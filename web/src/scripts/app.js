@@ -16,7 +16,7 @@ import {
 } from './log-viewer.js';
 import { buildPlayerQuery, connectionIdentity, friendlyReason, trackingFieldValue } from './player-activity.js';
 import { lifecycleNotice, lifecyclePresentation, normalizeServerStatus } from './server-lifecycle.js';
-import { buildMetricSessionQuery, chartSeries, cpuCores, newestSessions } from './metrics-sessions.js';
+import { buildMetricSessionQuery, chartSeries, coresFromMask, cpuCores, describeServerFps, maskFromCores, newestSessions } from './metrics-sessions.js';
 
 'use strict';
 
@@ -880,6 +880,7 @@ function renderMetricSessionDetail(detail) {
   setText('session-stat-cores', `${fmtCores(summary.avgCpuCoresUsed)} / ${fmtCores(summary.peakCpuCoresUsed)}`);
   setText('session-stat-ram', `${fmtPercent(summary.avgMemoryPercent)} / ${fmtPercent(summary.peakMemoryPercent)}`);
   setText('session-stat-population', `${fmtCount(summary.peakActivePlayers)} / ${fmtCount(summary.peakActiveHeadlessClients)}`);
+  setText('session-stat-fps', `${fmtCount(summary.avgServerFps)} / ${fmtCount(summary.minServerFps)}`);
 
   const note = document.getElementById('session-detail-note');
   const noSamples = detail.samples.length === 0;
@@ -905,6 +906,7 @@ async function renderMetricSessionChart(samples) {
         { label: 'RAM', data: series.memory, borderColor: '#2fbf71', backgroundColor: 'transparent', tension: .25, pointRadius: 0, borderWidth: 2, yAxisID: 'resources' },
         { label: 'Players', data: series.players, borderColor: '#f2a93b', backgroundColor: 'transparent', stepped: 'before', pointRadius: 0, borderWidth: 1.5, spanGaps: false, yAxisID: 'population' },
         { label: 'HC', data: series.headless, borderColor: '#9b7bff', backgroundColor: 'transparent', stepped: 'before', pointRadius: 0, borderWidth: 1.5, spanGaps: false, yAxisID: 'population' },
+        { label: 'Server FPS', data: series.fps, borderColor: '#e86b9a', backgroundColor: 'transparent', tension: .25, pointRadius: 0, borderWidth: 1.5, spanGaps: false, yAxisID: 'population', hidden: series.fps.every(value => value === null) },
       ],
     },
     options: {
@@ -926,7 +928,7 @@ async function renderMetricSessionChart(samples) {
       scales: {
         x: { grid: { display: false }, ticks: { color: '#747783', maxTicksLimit: 8, callback: (_, index) => series.labels[index] ? new Date(series.labels[index]).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '' } },
         resources: { beginAtZero: true, grace: '10%', grid: { color: '#2c2d33' }, ticks: { color: '#747783', callback: value => `${value}%` }, title: { display: true, text: 'CPU / RAM %', color: '#747783' } },
-        population: { beginAtZero: true, position: 'right', grid: { drawOnChartArea: false }, ticks: { color: '#747783', precision: 0 }, title: { display: true, text: 'Players / HC', color: '#747783' } },
+        population: { beginAtZero: true, position: 'right', grid: { drawOnChartArea: false }, ticks: { color: '#747783', precision: 0 }, title: { display: true, text: 'Players / HC / FPS', color: '#747783' } },
       },
     },
   });
@@ -985,6 +987,7 @@ function renderMetrics(d) {
   renderUsageMetric('m-mem', 'm-mem-detail', d.memory);
   const temperature = metricNumber(d.temperature);
   setText('m-temp', temperature === null ? '—' : temperature + '°C');
+  renderServerFps(d.serverPerformance);
   const armaDisk = d.disk && d.disk.length
     ? (d.disk.find(dk => dk.mount === '/arma3') || d.disk.find(dk => dk.mount === '/') || d.disk[0])
     : null;
@@ -997,6 +1000,16 @@ function renderMetrics(d) {
     // Fall back to host-disk percentage until the watchdog completes its first scan.
     renderUsageMetric('m-disk', 'm-disk-detail', { ...armaDisk, total: armaDisk.size });
   }
+}
+
+function renderServerFps(perf) {
+  const card = document.getElementById('m-fps-card');
+  if (!card) return;
+  const view = describeServerFps(perf);
+  setText('m-fps', view.value);
+  setText('m-fps-detail', view.detail);
+  card.title = view.title;
+  card.dataset.fpsLevel = view.level;
 }
 
 function updateMetricCards(d) {
@@ -2348,8 +2361,8 @@ async function loadStartupSettings() {
   const command = document.getElementById('startup-command');
   if (!command) return;
   try {
-    const { settings, command: startupCommand } = await GET('/api/startup');
-    fillStartupForm(settings);
+    const { settings, command: startupCommand, cpus } = await GET('/api/startup');
+    fillStartupForm(settings, cpus);
     command.textContent = startupCommand;
     await refreshHeadlessClientStatus();
   } catch (e) {
@@ -2358,8 +2371,8 @@ async function loadStartupSettings() {
 
   document.getElementById('btn-save-startup').onclick = async () => {
     try {
-      const { settings, command: startupCommand } = await PUT('/api/startup', readStartupForm());
-      fillStartupForm(settings);
+      const { settings, command: startupCommand, cpus } = await PUT('/api/startup', readStartupForm());
+      fillStartupForm(settings, cpus);
       document.getElementById('startup-command').textContent = startupCommand;
       await refreshHeadlessClientStatus();
       toast('Startup settings saved');
@@ -2453,7 +2466,7 @@ async function downloadCreatorDlcs(btn) {
   }
 }
 
-function fillStartupForm(s) {
+function fillStartupForm(s, cpus) {
   setVal('startup-binary', s.serverBinary);
   setVal('startup-ip', s.ip);
   setVal('startup-port', s.port);
@@ -2470,6 +2483,68 @@ function fillStartupForm(s) {
   setChecked('startup-lowercase', s.lowerCaseMods);
   setChecked('startup-validate', s.validateServerFiles);
   setChecked('startup-disable-battleye', s.disableBattleEye);
+  setVal('startup-idle-fps', s.idleFpsLimit ?? '');
+  renderCpuPicker(cpus, s.cpuAffinity, s.cpuMainThreadAffinity);
+}
+
+// -cpuAffinity / -cpuMainThreadAffinity are hex masks; the form shows them as core checkboxes and a core list.
+function renderCpuPicker(cpus, affinityMask, mainMask) {
+  const container = document.getElementById('startup-cpu-cores');
+  if (!container) return;
+  const allowed = cpus?.allowedCores || [];
+  const selected = coresFromMask(affinityMask);
+  const cores = [...new Set([...allowed, ...selected])].sort((a, b) => a - b);
+  container.replaceChildren(...cores.map(core => {
+    const label = document.createElement('label');
+    label.className = 'cpu-core';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = String(core);
+    input.checked = selected.includes(core);
+    const text = document.createElement('span');
+    text.textContent = String(core);
+    if (allowed.length && !allowed.includes(core)) {
+      label.classList.add('unavailable');
+      label.title = 'This server cannot run on this core; untick it';
+    }
+    label.append(input, text);
+    return label;
+  }));
+  container.onchange = () => renderMainCoreOptions(container.dataset.mainMask || '');
+  container.dataset.mainMask = mainMask || '';
+  const help = document.getElementById('startup-cpu-help');
+  if (help) {
+    help.textContent = allowed.length
+      ? `This server can use ${allowed.length} ${allowed.length === 1 ? 'core' : 'cores'} (${allowed[0]}–${allowed[allowed.length - 1]}). Leave every core unticked to let Arma use them all; ticking cores adds -cpuAffinity.`
+      : 'Leave every core unticked to let Arma use them all. Ticking cores adds -cpuAffinity.';
+  }
+  renderMainCoreOptions(mainMask || '');
+}
+
+function selectedCpuCores() {
+  return [...document.querySelectorAll('#startup-cpu-cores input:checked')].map(input => Number(input.value));
+}
+
+function renderMainCoreOptions(preferredMask) {
+  const select = document.getElementById('startup-main-core');
+  if (!select) return;
+  const current = select.value || preferredMask;
+  const picked = selectedCpuCores();
+  const candidates = picked.length
+    ? picked
+    : [...document.querySelectorAll('#startup-cpu-cores input')].map(input => Number(input.value));
+  const options = [['', 'Not pinned'], ...candidates.map(core => [maskFromCores([core]), `Core ${core}`])];
+  // A several-core mask set outside the form stays selectable so saving does not silently drop it. A single
+  // core that is no longer ticked above falls back to "Not pinned" instead.
+  if (coresFromMask(current).length > 1 && !options.some(([value]) => value === current)) options.push([current, `Custom (${current})`]);
+  select.replaceChildren(...options.map(([value, text]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    return option;
+  }));
+  select.value = options.some(([value]) => value === current) ? current : '';
+  document.getElementById('startup-cpu-cores').dataset.mainMask = select.value;
 }
 
 function readStartupForm() {
@@ -2494,6 +2569,9 @@ function readStartupForm() {
     lowerCaseMods      : getChecked('startup-lowercase'),
     validateServerFiles: getChecked('startup-validate'),
     disableBattleEye   : getChecked('startup-disable-battleye'),
+    idleFpsLimit       : toIntN('startup-idle-fps'),
+    cpuAffinity        : maskFromCores(selectedCpuCores()),
+    cpuMainThreadAffinity: getVal('startup-main-core'),
   };
 }
 

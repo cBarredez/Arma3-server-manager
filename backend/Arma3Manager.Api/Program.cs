@@ -46,6 +46,8 @@ builder.Services.AddSingleton<ModJobRegistry>();
 builder.Services.AddSingleton<BattlEyeRconClient>();
 builder.Services.AddSingleton<PlayerActivityService>();
 builder.Services.AddHostedService(services => services.GetRequiredService<PlayerActivityService>());
+builder.Services.AddSingleton<ServerPerformanceMonitor>();
+builder.Services.AddHostedService(services => services.GetRequiredService<ServerPerformanceMonitor>());
 builder.Services.AddSingleton<MetricsSampler>();
 builder.Services.AddHostedService(services => services.GetRequiredService<MetricsSampler>());
 builder.Services.AddSingleton<FileIndexer>();

@@ -311,6 +311,7 @@ html, body {
   flex-shrink: 0;
 }
 .metric-icon.cpu,
+.metric-icon.fps,
 .metric-icon.mem,
 .metric-icon.disk,
 .metric-icon.temp {
@@ -332,6 +333,12 @@ html, body {
   min-height: .9rem;
   white-space: nowrap;
 }
+
+/* Server FPS: below 15 the AI and vehicles visibly lag; 30+ is healthy. */
+#m-fps-card[data-fps-level="good"] #m-fps { color: var(--success); }
+#m-fps-card[data-fps-level="warn"] #m-fps { color: var(--warning); }
+#m-fps-card[data-fps-level="bad"] #m-fps { color: var(--danger); }
+#m-fps-card[data-fps-level="bad"] .metric-icon.fps { background: rgba(var(--danger-rgb), .12); color: var(--danger); }
 
 .metric-label {
   font-size: .78rem;
@@ -583,7 +590,7 @@ html, body {
 .session-detail-stats {
   display: grid;
   gap: .65rem;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   margin-bottom: .85rem;
 }
 .session-detail-stats > div {
@@ -604,6 +611,7 @@ html, body {
 }
 .session-detail-stats > div:nth-child(3)::before { background: var(--success); }
 .session-detail-stats > div:nth-child(4)::before { background: var(--warning); }
+.session-detail-stats > div:nth-child(5)::before { background: #e86b9a; }
 .session-detail-stats span {
   color: #777a85;
   display: block;
@@ -889,6 +897,36 @@ html, body {
   text-transform: uppercase;
   vertical-align: 2px;
 }
+.perf-settings {
+  border-left: 2px solid rgba(73, 193, 255, .3);
+  padding-left: 1rem;
+}
+.perf-settings-title {
+  color: #c9d1dc;
+  font-size: .8rem;
+  font-weight: 700;
+  margin-bottom: .5rem;
+}
+.cpu-core-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+}
+.cpu-core {
+  align-items: center;
+  border: 1px solid #353740;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: .72rem;
+  gap: .3rem;
+  padding: .25rem .5rem;
+}
+.cpu-core:has(input:checked) { background: var(--accent-soft); border-color: var(--accent); }
+.cpu-core:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cpu-core.unavailable { border-color: rgba(var(--danger-rgb), .6); color: #f19a9a; }
+.cpu-core input { margin: 0; }
 .hc-help {
   color: #8793a5;
   font-size: .7rem;

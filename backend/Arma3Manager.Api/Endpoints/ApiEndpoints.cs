@@ -160,20 +160,30 @@ public static class ApiEndpoints
             });
         });
         
+        // idleFPSLimit lives in server.cfg. The form shows the panel's value or, if the panel never set one, whatever
+        // server.cfg has; clearing a value the form showed removes the line.
+        async Task<StartupSettings> WithIdleFpsFromServerCfgAsync(StartupSettings settings) => settings.IdleFpsLimit is null
+            ? settings with { IdleFpsLimit = await ServerCfgWriter.ReadIntegerAsync(settings.ServerCfg, ServerCfgWriter.IdleFpsLimitKey) }
+            : settings;
+
         api.MapGet("/startup", async () =>
         {
-            var settings = await store.GetStartupAsync(paths, cfg);
+            var settings = await WithIdleFpsFromServerCfgAsync(await store.GetStartupAsync(paths, cfg));
             var mods = await store.GetActiveCreatorDlcPathsAsync(cfg);
-            return Results.Json(new { settings, command = CommandBuilder.Build(paths, settings, mods) });
+            return Results.Json(new { settings, command = CommandBuilder.Build(paths, settings, mods), cpus = CpuTopology.Describe() });
         });
         
         api.MapPut("/startup", async (StartupSettings settings, RuntimeState runtime) =>
         {
             settings = settings.Normalized(paths, cfg);
+            if (StartupSettingsValidator.Validate(settings) is { } error) return Results.Json(new { error }, statusCode: 400);
+            var shown = await WithIdleFpsFromServerCfgAsync(await store.GetStartupAsync(paths, cfg));
             await store.SaveStartupAsync(settings);
             await ServerCfgWriter.ApplyAsync(settings);
+            if (settings.IdleFpsLimit is null && shown.IdleFpsLimit is not null)
+                await ServerCfgWriter.RemoveIntegerAsync(settings.ServerCfg, ServerCfgWriter.IdleFpsLimitKey);
             var mods = await store.GetActiveCreatorDlcPathsAsync(cfg);
-            return Results.Json(new { settings, command = CommandBuilder.Build(paths, settings, mods) });
+            return Results.Json(new { settings, command = CommandBuilder.Build(paths, settings, mods), cpus = CpuTopology.Describe() });
         });
 
         api.MapGet("/missions", async () =>
@@ -336,7 +346,7 @@ public static class ApiEndpoints
             return dlc is null ? Results.Json(new { error = "Creator DLC not found" }, statusCode: 404) : Results.Json(dlc);
         });
         
-        api.MapGet("/metrics", async (MetricsSampler sampler) =>
+        api.MapGet("/metrics", async (MetricsSampler sampler, ServerPerformanceMonitor performance) =>
         {
             var memory = MetricsReader.ReadMemory();
             var sample = sampler.Current;
@@ -348,6 +358,7 @@ public static class ApiEndpoints
                 disk = new[] { MetricsReader.ReadDisk(paths.Arma3Dir, "/arma3") },
                 trackedDiskUsage = trackedBytes is null ? null : new { bytes = trackedBytes.Value },
                 temperature = sample.Temperature,
+                serverPerformance = performance.Snapshot(),
                 network = Array.Empty<object>()
             });
         });
