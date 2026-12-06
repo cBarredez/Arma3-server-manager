@@ -120,7 +120,7 @@ import RuntimeStatus from '../components/RuntimeStatus.vue';
 
         <!-- Metric cards -->
         <div class="row g-4 mb-4">
-          <div class="col-6 col-md-3">
+          <div class="col-6 col-lg">
             <div class="metric-card">
               <div class="metric-icon cpu"><i class="fa fa-microchip"></i></div>
               <div>
@@ -130,7 +130,17 @@ import RuntimeStatus from '../components/RuntimeStatus.vue';
               </div>
             </div>
           </div>
-          <div class="col-6 col-md-3">
+          <div class="col-6 col-lg">
+            <div class="metric-card" id="m-fps-card">
+              <div class="metric-icon fps"><i class="fa fa-gauge-high"></i></div>
+              <div>
+                <div class="metric-value" id="m-fps">—</div>
+                <div class="metric-subvalue" id="m-fps-detail">—</div>
+                <div class="metric-label">Server FPS</div>
+              </div>
+            </div>
+          </div>
+          <div class="col-6 col-lg">
             <div class="metric-card">
               <div class="metric-icon mem"><i class="fa fa-memory"></i></div>
               <div>
@@ -140,7 +150,7 @@ import RuntimeStatus from '../components/RuntimeStatus.vue';
               </div>
             </div>
           </div>
-          <div class="col-6 col-md-3">
+          <div class="col-6 col-lg">
             <div class="metric-card">
               <div class="metric-icon disk"><i class="fa fa-hard-drive"></i></div>
               <div>
@@ -150,7 +160,7 @@ import RuntimeStatus from '../components/RuntimeStatus.vue';
               </div>
             </div>
           </div>
-          <div class="col-6 col-md-3">
+          <div class="col-6 col-lg">
             <div class="metric-card">
               <div class="metric-icon temp"><i class="fa fa-temperature-half"></i></div>
               <div>
@@ -490,6 +500,26 @@ import RuntimeStatus from '../components/RuntimeStatus.vue';
               <div id="startup-headless-status" class="hc-process-status is-idle" aria-live="polite">HC disabled</div>
             </div>
             <div class="col-md-3"><label class="form-label">SteamCMD Flags</label><input id="startup-steam-flags" class="form-control" /></div>
+            <div class="col-12 perf-settings">
+              <div class="perf-settings-title"><i class="fa fa-gauge-high me-2"></i>Performance <span class="hc-advanced-tag">Arma 3 2.22</span></div>
+              <div class="row g-3">
+                <div class="col-md-3">
+                  <label class="form-label" for="startup-idle-fps">Idle FPS Limit</label>
+                  <input id="startup-idle-fps" class="form-control" type="number" min="5" max="1000" placeholder="30 (game default)" aria-describedby="startup-idle-fps-help" />
+                  <div id="startup-idle-fps-help" class="hc-help">FPS cap while nobody is connected. A low value (10–15) saves CPU on an empty server. Saved in server.cfg as idleFPSLimit.</div>
+                </div>
+                <div class="col-md-6">
+                  <label class="form-label" id="startup-cpu-label">CPU Cores</label>
+                  <div id="startup-cpu-cores" class="cpu-core-picker" role="group" aria-labelledby="startup-cpu-label" aria-describedby="startup-cpu-help"></div>
+                  <div id="startup-cpu-help" class="hc-help">Leave every core unticked to let Arma use them all. Ticking cores adds -cpuAffinity.</div>
+                </div>
+                <div class="col-md-3">
+                  <label class="form-label" for="startup-main-core">Main Thread Core</label>
+                  <select id="startup-main-core" class="form-select" aria-describedby="startup-main-core-help"><option value="">Not pinned</option></select>
+                  <div id="startup-main-core-help" class="hc-help">Pins the simulation thread (-cpuMainThreadAffinity). Pick a core nothing else heavy uses.</div>
+                </div>
+              </div>
+            </div>
             <div class="col-12 d-flex flex-wrap gap-3">
               <label class="form-check form-switch"><input id="startup-auto-update" class="form-check-input" type="checkbox" /> <span class="form-check-label">Automatic Updates</span></label>
               <label class="form-check form-switch"><input id="startup-lowercase" class="form-check-input" type="checkbox" /> <span class="form-check-label">Repair Lowercase Mods</span></label>
@@ -665,10 +695,11 @@ import RuntimeStatus from '../components/RuntimeStatus.vue';
                       <div><span>CORES AVG / PEAK</span><strong id="session-stat-cores">—</strong></div>
                       <div><span>RAM AVG / PEAK</span><strong id="session-stat-ram">—</strong></div>
                       <div><span>PLAYERS / HC PEAK</span><strong id="session-stat-population">—</strong></div>
+                      <div><span>SERVER FPS AVG / MIN</span><strong id="session-stat-fps">—</strong></div>
                     </div>
                     <div class="session-chart-shell">
                       <div class="session-chart-title"><span>SESSION TIMELINE</span><small>Hover to inspect a synchronized sample</small></div>
-                      <canvas id="chart-session-detail" height="230" aria-label="Session CPU, RAM, players and headless client history" role="img"></canvas>
+                      <canvas id="chart-session-detail" height="230" aria-label="Session CPU, RAM, players, headless client and server FPS history" role="img"></canvas>
                     </div>
                     <div id="session-detail-note" class="session-detail-note d-none"><i class="fa fa-circle-info"></i><span></span></div>
                   </div>

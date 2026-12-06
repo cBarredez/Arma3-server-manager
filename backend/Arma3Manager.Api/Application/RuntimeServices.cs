@@ -118,8 +118,16 @@ public sealed class LogHub
         }
     }
 
+    /// <summary>
+    /// Optional consumer for lines that should not be kept in the live log: given (type, data, source), it returns
+    /// true when it took the line. ServerPerformanceMonitor uses it for the periodic #monitords reports.
+    /// </summary>
+    public Func<string, string, string, bool>? Intercept { get; set; }
+
     public LogEntry Push(string type, string data, string source = "manager", string? runId = null)
     {
+        if (Intercept is { } intercept && data is not null && intercept(type, data, source))
+            return new(type, data, DateTimeOffset.UtcNow, 0, source, runId);
         LogEntry entry;
         lock (gate)
         {

@@ -66,6 +66,9 @@ public sealed class PlayerActivityService : BackgroundService
         }
     }
 
+    /// <summary>Whether the current run uses BattlEye, and therefore whether this service keeps RCon connected.</summary>
+    public bool BattleEyeEnabled => battleEyeEnabled;
+
     /// <summary>Current human RCon roster size, or null when RCon cannot provide an authoritative observation.</summary>
     public int? ActivePlayerCount
     {
